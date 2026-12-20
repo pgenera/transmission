@@ -667,3 +667,69 @@ TEST(LocalData, PostCallbackDispatchesCompletions)
 
     local_data.shutdown();
 }
+
+TEST(LocalData, WriteQueueBackpressureThresholds)
+{
+    auto backend = std::make_unique<AsyncStubBackend>();
+    auto mutex = std::mutex{};
+    auto cv = std::condition_variable{};
+    auto entered = false;
+    auto release = false;
+
+    backend->on_write = [&](tr_torrent_id_t /*tor_id*/, tr_byte_span_t /*byte_span*/)
+    {
+        auto lock = std::unique_lock{ mutex };
+        if (!entered)
+        {
+            entered = true;
+            cv.notify_all();
+        }
+        cv.wait(lock, [&]() { return release; });
+    };
+
+    auto const baseline = tr::LocalData::enqueued_write_bytes();
+    auto local_data = tr::LocalData{ std::move(backend), 2U };
+
+    static constexpr size_t ChunkSize = 16U * 1024U;
+    static constexpr uint64_t SoftChunks = tr::LocalData::WriteQueueSoftLimitBytes / ChunkSize;
+    static constexpr uint64_t HardChunks = tr::LocalData::WriteQueueHardLimitBytes / ChunkSize;
+
+    auto offset = uint64_t{ 0U };
+    auto enqueue_chunk = [&]()
+    {
+        auto data = std::make_unique<tr::LocalData::BlockData>(ChunkSize, uint8_t{ 0x11U });
+        local_data.write(1, { .begin = offset, .end = offset + ChunkSize }, std::move(data), {});
+        offset += ChunkSize;
+    };
+
+    enqueue_chunk();
+    {
+        auto lock = std::unique_lock{ mutex };
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds{ 5 }, [&]() { return entered; }));
+    }
+
+    for (uint64_t i = 1U; i < SoftChunks; ++i)
+    {
+        enqueue_chunk();
+    }
+    EXPECT_EQ(tr::LocalData::WriteQueueSoftLimitBytes, local_data.pending_write_bytes());
+    EXPECT_GE(tr::LocalData::enqueued_write_bytes(), baseline + tr::LocalData::WriteQueueSoftLimitBytes);
+
+    for (uint64_t i = SoftChunks; i < HardChunks; ++i)
+    {
+        enqueue_chunk();
+    }
+    EXPECT_EQ(tr::LocalData::WriteQueueHardLimitBytes, local_data.pending_write_bytes());
+    EXPECT_GE(tr::LocalData::enqueued_write_bytes(), baseline + tr::LocalData::WriteQueueHardLimitBytes);
+
+    {
+        auto const lock = std::scoped_lock{ mutex };
+        release = true;
+    }
+    cv.notify_all();
+
+    local_data.shutdown();
+
+    EXPECT_EQ(0U, local_data.pending_write_bytes());
+    EXPECT_EQ(baseline, tr::LocalData::enqueued_write_bytes());
+}
