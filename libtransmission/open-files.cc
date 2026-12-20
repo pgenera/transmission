@@ -145,8 +145,14 @@ tr_open_files::Handle tr_open_files::acquire(
     bool writable,
     std::string_view const filename,
     tr_file_preallocation allocation,
-    uint64_t file_size)
+    uint64_t file_size,
+    bool* created)
 {
+    if (created != nullptr)
+    {
+        *created = false;
+    }
+
     auto key = make_key(tor_id, file_num);
     {
         auto lock = std::unique_lock{ mutex_ };
@@ -286,6 +292,11 @@ tr_open_files::Handle tr_open_files::acquire(
         guard.finished = true;
         pool_.add(std::move(key)) = file;
         opening_cv_.notify_all();
+    }
+
+    if (created != nullptr)
+    {
+        *created = !already_existed;
     }
 
     return Handle{ std::move(file) };

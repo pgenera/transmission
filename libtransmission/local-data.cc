@@ -43,6 +43,7 @@
 #include "libtransmission/torrent.h"
 #include "libtransmission/torrents.h"
 #include "libtransmission/tr-assert.h"
+#include "libtransmission/tr-macros.h"
 #include "libtransmission/tr-strbuf.h"
 #include "libtransmission/transmission.h"
 #include "libtransmission/utils.h"
@@ -77,12 +78,22 @@ bool read_entire_buf(tr_sys_file_t const fd, uint64_t file_offset, std::span<uin
     while (!std::empty(buf))
     {
         auto n_read = uint64_t{};
-        if (!tr_sys_file_read_at(fd, std::data(buf), std::size(buf), file_offset, &n_read, &error) || n_read == 0U)
+        if (!tr_sys_file_read_at(fd, std::data(buf), std::size(buf), file_offset, &n_read, &error))
         {
+            if (error.code() == EINTR)
+            {
+                error = {};
+                continue;
+            }
             if (!error)
             {
                 error.set_from_errno(EIO);
             }
+            return false;
+        }
+        if (n_read == 0U)
+        {
+            error.set_from_errno(EIO);
             return false;
         }
 
@@ -98,12 +109,22 @@ bool write_entire_buf(tr_sys_file_t const fd, uint64_t file_offset, std::span<ui
     while (!std::empty(buf))
     {
         auto n_written = uint64_t{};
-        if (!tr_sys_file_write_at(fd, std::data(buf), std::size(buf), file_offset, &n_written, &error) || n_written == 0U)
+        if (!tr_sys_file_write_at(fd, std::data(buf), std::size(buf), file_offset, &n_written, &error))
         {
+            if (error.code() == EINTR)
+            {
+                error = {};
+                continue;
+            }
             if (!error)
             {
                 error.set_from_errno(EIO);
             }
+            return false;
+        }
+        if (n_written == 0U)
+        {
+            error.set_from_errno(EIO);
             return false;
         }
 
@@ -504,9 +525,13 @@ private:
         {
             auto const suffix = snapshot.incomplete_file_naming_enabled ? tr_torrent_files::PartialFileSuffix : ""sv;
             auto const filename = tr_pathbuf{ snapshot.current_dir, '/', snapshot.files.path(file_index), suffix };
-            if (auto fd = open_files_.acquire(snapshot.id, file_index, writable, filename, prealloc, file_size); fd)
+            auto created = false;
+            if (auto fd = open_files_.acquire(snapshot.id, file_index, writable, filename, prealloc, file_size, &created); fd)
             {
-                notify_file_created(snapshot.session);
+                if (created)
+                {
+                    notify_file_created(snapshot.session);
+                }
                 return fd;
             }
 
@@ -842,6 +867,11 @@ public:
         return local_enqueued_write_bytes_.load(std::memory_order_relaxed);
     }
 
+    [[nodiscard]] uint64_t empty_worker_wakeups() const noexcept
+    {
+        return empty_worker_wakeups_.load(std::memory_order_relaxed);
+    }
+
 private:
     enum class TaskKind : uint8_t
     {
@@ -955,6 +985,7 @@ private:
     {
         auto const write_bytes = task.write_bytes;
         auto const tor_id = task.tor_id;
+        auto should_notify = false;
 
         {
             auto const lock = std::scoped_lock{ mutex_ };
@@ -964,14 +995,18 @@ private:
             ++torrent_pending_[tor_id];
             ++total_pending_;
             add_write_bytes(write_bytes);
+            auto const awake_idle = post_callback_ ? (worker_count_ - waiting_workers_ - std::size(active_)) : size_t{ 0U };
+            should_notify = waiting_workers_ > 0U && std::size(queue_) > awake_idle;
         }
 
-        worker_cv_.notify_one();
+        if (should_notify)
+        {
+            worker_cv_.notify_one();
+        }
     }
 
     std::optional<Task> pop_next_runnable_locked()
     {
-        static constexpr size_t MaxScanDepth = 64U;
         auto const limit = std::min(std::size(queue_), MaxScanDepth);
         for (size_t i = 0; i < limit; ++i)
         {
@@ -1058,11 +1093,36 @@ private:
         }
 
         // Remove from active_ before dispatching so non-conflicting queued tasks can proceed immediately.
+        auto waiting = size_t{ 0U };
+        auto wake_count = size_t{ 0U };
         {
             auto const lock = std::scoped_lock{ mutex_ };
             std::erase_if(active_, [seq](ActiveTask const& act) { return act.seq == seq; });
+            waiting = waiting_workers_;
+            if (waiting > 0U && !std::empty(queue_))
+            {
+                auto const limit = std::min(std::size(queue_), MaxScanDepth);
+                for (size_t i = 0; i < limit && wake_count < waiting; ++i)
+                {
+                    if (can_run_locked(i))
+                    {
+                        ++wake_count;
+                    }
+                }
+            }
         }
-        worker_cv_.notify_all();
+
+        if (wake_count >= waiting && waiting > 1U)
+        {
+            worker_cv_.notify_all();
+        }
+        else
+        {
+            for (size_t i = 0; i < wake_count; ++i)
+            {
+                worker_cv_.notify_one();
+            }
+        }
 
         if (completion)
         {
@@ -1099,6 +1159,7 @@ private:
             auto next = std::optional<Task>{};
             {
                 auto lock = std::unique_lock{ mutex_ };
+                auto waited = false;
                 for (;;)
                 {
                     if ((next = pop_next_runnable_locked()))
@@ -1111,7 +1172,15 @@ private:
                         return;
                     }
 
+                    if (waited)
+                    {
+                        empty_worker_wakeups_.fetch_add(1U, std::memory_order_relaxed);
+                    }
+
+                    ++waiting_workers_;
                     worker_cv_.wait(lock);
+                    --waiting_workers_;
+                    waited = true;
                 }
             }
 
@@ -1141,6 +1210,8 @@ private:
         drain_cv_.wait(lock, [this]() { return total_pending_ == 0U; });
     }
 
+    static constexpr size_t MaxScanDepth = 64U;
+
     std::unique_ptr<Backend> backend_;
     PostCallback post_callback_;
     size_t const worker_count_;
@@ -1152,19 +1223,54 @@ private:
     std::vector<ActiveTask> active_;
     std::unordered_map<tr_torrent_id_t, size_t> torrent_pending_;
     size_t total_pending_ = 0U;
+    size_t waiting_workers_ = 0U;
     uint64_t next_seq_ = 1U;
     bool stopping_ = false;
     std::atomic<uint64_t> local_enqueued_write_bytes_{ 0U };
+    std::atomic<uint64_t> empty_worker_wakeups_{ 0U };
 
     std::vector<std::thread> workers_;
 };
+
+namespace
+{
+[[nodiscard]] constexpr bool supports_concurrent_positional_io() noexcept
+{
+#if defined(_WIN32)
+    return false;
+#elif defined(__APPLE__)
+    return true;
+#elif defined(__UCLIBC__) && !TR_UCLIBC_CHECK_VERSION(0, 9, 28)
+    return false;
+#elif defined(HAVE_PREAD) && defined(HAVE_PWRITE)
+    return true;
+#else
+    return false;
+#endif
+}
+
+[[nodiscard]] size_t clamp_file_io_workers(size_t const worker_count)
+{
+    if (!supports_concurrent_positional_io() && worker_count > 1U)
+    {
+        tr_logAddWarn(
+            "Concurrent positional file I/O (pread/pwrite) is unavailable on this platform; limiting LocalData workers to 1");
+        return 1U;
+    }
+
+    return worker_count;
+}
+} // namespace
 
 LocalData::LocalData(
     tr_torrents const& torrents,
     tr_open_files& open_files,
     size_t worker_count,
     PostCallback post_callback)
-    : impl_{ std::make_unique<Impl>(std::make_unique<DefaultBackend>(torrents, open_files), worker_count, std::move(post_callback)) }
+    : impl_{ std::make_unique<Impl>(
+          std::make_unique<DefaultBackend>(torrents, open_files),
+          clamp_file_io_workers(worker_count),
+          std::move(post_callback)) }
 {
 }
 
@@ -1238,20 +1344,28 @@ void LocalData::shutdown()
     impl_->shutdown();
 }
 
+bool LocalData::supports_concurrent_file_io() noexcept
+{
+    return supports_concurrent_positional_io();
+}
+
 size_t LocalData::default_worker_count() noexcept
 {
+    auto count = size_t{};
     if (auto const env = tr_env_get_string("TR_IO_WORKERS"); !std::empty(env))
     {
         char* end = nullptr;
         auto const parsed = std::strtol(env.c_str(), &end, 10);
         if (end != env.c_str() && *end == '\0' && parsed >= 0L)
         {
-            return std::clamp<size_t>(static_cast<size_t>(parsed), 0U, 16U);
+            count = std::clamp<size_t>(static_cast<size_t>(parsed), 0U, 16U);
+            return clamp_file_io_workers(count);
         }
     }
 
     auto const hw = std::thread::hardware_concurrency();
-    return hw == 0U ? 2U : std::clamp<size_t>(hw, 2U, 4U);
+    count = hw == 0U ? 2U : std::clamp<size_t>(hw, 2U, 4U);
+    return clamp_file_io_workers(count);
 }
 
 size_t LocalData::worker_count() const noexcept
@@ -1262,6 +1376,11 @@ size_t LocalData::worker_count() const noexcept
 uint64_t LocalData::pending_write_bytes() const noexcept
 {
     return impl_->pending_write_bytes();
+}
+
+uint64_t LocalData::empty_worker_wakeups() const noexcept
+{
+    return impl_->empty_worker_wakeups();
 }
 
 uint64_t LocalData::enqueued_write_bytes() noexcept

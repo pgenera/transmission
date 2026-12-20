@@ -124,8 +124,10 @@ public:
     void shutdown();
 
     [[nodiscard]] static size_t default_worker_count() noexcept;
+    [[nodiscard]] static bool supports_concurrent_file_io() noexcept;
     [[nodiscard]] size_t worker_count() const noexcept;
     [[nodiscard]] uint64_t pending_write_bytes() const noexcept;
+    [[nodiscard]] uint64_t empty_worker_wakeups() const noexcept;
     [[nodiscard]] static uint64_t enqueued_write_bytes() noexcept;
 
 private:

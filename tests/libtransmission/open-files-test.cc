@@ -7,8 +7,10 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <condition_variable>
 #include <cstddef> // size_t
 #include <cstdint> // uint64_t
+#include <mutex>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -325,4 +327,79 @@ TEST_F(OpenFilesTest, concurrentAcquireAndEviction)
             EXPECT_EQ(static_cast<uint8_t>((i * 13 + static_cast<int>(b) * 7 + 3) & 0xFF), header[b]);
         }
     }
+}
+
+TEST_F(OpenFilesTest, concurrentCreateReportsCreatedOnce)
+{
+    static constexpr auto TorId = tr_torrent_id_t{ 42 };
+    static constexpr int ThreadCount = 8;
+    static constexpr uint64_t FileSize = 4096U;
+
+    auto const filename = tr_pathbuf{ sandboxDir(), "/concurrent-create.bin" };
+    ASSERT_FALSE(tr_sys_path_exists(filename));
+
+    auto mutex = std::mutex{};
+    auto cv = std::condition_variable{};
+    auto ready = 0;
+    auto go = false;
+
+    auto created_count = std::atomic<int>{ 0 };
+    auto fds = std::array<tr_sys_file_t, ThreadCount>{};
+    fds.fill(TR_BAD_SYS_FILE);
+    auto handles = std::array<tr_open_files::Handle, ThreadCount>{};
+
+    auto threads = std::vector<std::thread>{};
+    threads.reserve(ThreadCount);
+    for (int i = 0; i < ThreadCount; ++i)
+    {
+        threads.emplace_back(
+            [&, i]()
+            {
+                {
+                    auto lock = std::unique_lock{ mutex };
+                    ++ready;
+                    cv.notify_all();
+                    cv.wait(lock, [&]() { return go; });
+                }
+
+                auto created = false;
+                auto handle = session_->openFiles().acquire(
+                    TorId,
+                    0U,
+                    true,
+                    filename,
+                    tr_file_preallocation::Sparse,
+                    FileSize,
+                    &created);
+                if (created)
+                {
+                    created_count.fetch_add(1);
+                }
+                if (handle)
+                {
+                    fds[static_cast<size_t>(i)] = handle.fd();
+                }
+                handles[static_cast<size_t>(i)] = std::move(handle);
+            });
+    }
+
+    {
+        auto lock = std::unique_lock{ mutex };
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds{ 5 }, [&]() { return ready == ThreadCount; }));
+        go = true;
+    }
+    cv.notify_all();
+
+    for (auto& thread : threads)
+    {
+        thread.join();
+    }
+
+    ASSERT_NE(TR_BAD_SYS_FILE, fds[0]);
+    for (int i = 0; i < ThreadCount; ++i)
+    {
+        EXPECT_TRUE(handles[static_cast<size_t>(i)]);
+        EXPECT_EQ(fds[0], fds[static_cast<size_t>(i)]);
+    }
+    EXPECT_EQ(1, created_count.load());
 }

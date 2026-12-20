@@ -461,3 +461,83 @@ TEST_F(TorrentTest, asyncWriteAndPieceTestLifecycle)
     EXPECT_FALSE(piece1_state.has_piece);
     EXPECT_FALSE(piece1_state.has_first_block);
 }
+
+TEST_F(TorrentTest, onPieceTestedIgnoresPassAfterCompletionInvalidated)
+{
+    static constexpr uint32_t PieceSize = 24576U; // 1.5 * 16 KiB block size so block 1 straddles piece 0 and piece 1
+    static constexpr uint64_t TotalSize = uint64_t{ PieceSize } * 2U;
+
+    auto const piece0_hash = tr_sha1::digest(std::vector<uint8_t>(PieceSize, uint8_t{ 0x00U }));
+    auto const piece1_hash = tr_sha1::digest(std::vector<uint8_t>(PieceSize, uint8_t{ 0x11U }));
+    auto pieces_str = std::string{};
+    pieces_str.reserve(std::size(piece0_hash) + std::size(piece1_hash));
+    for (auto const b : piece0_hash)
+    {
+        pieces_str.push_back(static_cast<char>(b));
+    }
+    for (auto const b : piece1_hash)
+    {
+        pieces_str.push_back(static_cast<char>(b));
+    }
+
+    auto const name = std::string_view{ "edge-block.bin" };
+    auto const benc =
+        std::string{ "d4:infod6:lengthi" } + std::to_string(TotalSize) + "e4:name" + std::to_string(std::size(name)) + ":" +
+        std::string{ name } + "12:piece lengthi" + std::to_string(PieceSize) + "e6:pieces" +
+        std::to_string(std::size(pieces_str)) + ":" + pieces_str + "ee";
+
+    auto ctor = tr_ctor{ session_ };
+    ASSERT_TRUE(ctor.set_metainfo(benc));
+    ctor.set_paused(TR_FORCE, true);
+    auto* const tor = createTorrentAndWaitForVerifyDone(&ctor);
+    ASSERT_NE(nullptr, tor);
+    ASSERT_EQ(2U, tor->piece_count());
+    ASSERT_EQ(3U, tor->block_count());
+
+    auto bad_pieces = std::vector<tr_piece_index_t>{};
+    auto completed_pieces = std::vector<tr_piece_index_t>{};
+    auto const bad_conn = tor->got_bad_piece_.connect(
+        [&bad_pieces](tr_torrent* /*t*/, tr_piece_index_t piece) { bad_pieces.push_back(piece); });
+    auto const completed_conn = tor->piece_completed_.connect(
+        [&completed_pieces](tr_torrent* /*t*/, tr_piece_index_t piece) { completed_pieces.push_back(piece); });
+    (void)bad_conn;
+    (void)completed_conn;
+
+    struct Result
+    {
+        bool has_piece1 = false;
+        bool checked_piece1 = false;
+        bool has_block1 = false;
+    };
+
+    auto promise = std::make_shared<std::promise<Result>>();
+    auto future = promise->get_future();
+    auto* const sess = session_;
+    auto const tor_id = tor->id();
+    sess->run_in_session_thread(
+        [sess, tor_id, promise]()
+        {
+            auto* const t = sess->torrents().get(tor_id);
+            ASSERT_NE(nullptr, t);
+            t->mark_piece_checked_result(1U, false);
+            t->on_block_received(0U);
+            t->on_block_received(2U);
+            t->on_block_received(1U);
+            t->on_piece_tested(0U, false);
+            t->on_piece_tested(1U, true);
+            promise->set_value(
+                { .has_piece1 = t->has_piece(1U),
+                  .checked_piece1 = t->is_piece_checked(1U),
+                  .has_block1 = t->has_block(1U) });
+        });
+
+    ASSERT_EQ(std::future_status::ready, future.wait_for(5s));
+    auto const res = future.get();
+    session_->local_data.close_torrent(tor_id);
+
+    EXPECT_EQ((std::vector<tr_piece_index_t>{ 0U }), bad_pieces);
+    EXPECT_TRUE(std::empty(completed_pieces));
+    EXPECT_FALSE(res.has_piece1);
+    EXPECT_FALSE(res.checked_piece1);
+    EXPECT_FALSE(res.has_block1);
+}

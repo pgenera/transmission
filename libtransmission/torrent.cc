@@ -2285,8 +2285,11 @@ void tr_torrent::on_piece_tested(tr_piece_index_t const piece, bool const pass)
     checking_pieces_.unset(piece);
     if (pass)
     {
-        checked_pieces_.set(piece, true);
-        on_piece_completed(piece);
+        if (completion_.has_piece(piece))
+        {
+            checked_pieces_.set(piece, true);
+            on_piece_completed(piece);
+        }
     }
     else
     {

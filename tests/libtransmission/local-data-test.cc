@@ -733,3 +733,132 @@ TEST(LocalData, WriteQueueBackpressureThresholds)
     EXPECT_EQ(0U, local_data.pending_write_bytes());
     EXPECT_EQ(baseline, tr::LocalData::enqueued_write_bytes());
 }
+
+TEST(LocalData, IdleWorkersDoNotWakeOnEmptyQueue)
+{
+    auto mutex = std::mutex{};
+    auto cv = std::condition_variable{};
+    auto posted = std::deque<std::function<void()>>{};
+
+    auto post_cb = [&](std::function<void()> fn)
+    {
+        {
+            auto const lock = std::scoped_lock{ mutex };
+            posted.push_back(std::move(fn));
+        }
+        cv.notify_one();
+    };
+
+    auto backend = std::make_unique<AsyncStubBackend>();
+    auto local_data = tr::LocalData{ std::move(backend), 4U, post_cb };
+
+    // Give workers time to park on worker_cv_.
+    std::this_thread::sleep_for(std::chrono::milliseconds{ 20 });
+
+    auto done = false;
+
+    for (uint64_t i = 0; i < 200U; ++i)
+    {
+        done = false;
+        auto data = std::make_unique<tr::LocalData::BlockData>(16U, static_cast<uint8_t>(i & 0xFFU));
+        auto const begin = (i % 8U) * AsyncStubBackend::PieceSize;
+        local_data.write(
+            1,
+            { .begin = begin, .end = begin + 16U },
+            std::move(data),
+            [&](tr_torrent_id_t, tr_byte_span_t, tr_error const& error)
+            {
+                EXPECT_FALSE(error);
+                done = true;
+            });
+
+        auto fn = std::function<void()>{};
+        {
+            auto lock = std::unique_lock{ mutex };
+            ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds{ 5 }, [&]() { return !std::empty(posted); }));
+            fn = std::move(posted.front());
+            posted.pop_front();
+        }
+        fn();
+        ASSERT_TRUE(done);
+    }
+
+    EXPECT_LE(local_data.empty_worker_wakeups(), 10U);
+    local_data.shutdown();
+}
+
+TEST(LocalData, UnblockingWriteWakesMultipleConflictingReaders)
+{
+    auto backend = std::make_unique<AsyncStubBackend>();
+    auto mutex = std::mutex{};
+    auto cv = std::condition_variable{};
+    auto write_entered = false;
+    auto release_write = false;
+    auto active_readers = 0;
+    auto max_active_readers = 0;
+    auto readers_reached = 0;
+
+    backend->on_write = [&](tr_torrent_id_t /*tor_id*/, tr_byte_span_t /*byte_span*/)
+    {
+        auto lock = std::unique_lock{ mutex };
+        write_entered = true;
+        cv.notify_all();
+        cv.wait(lock, [&]() { return release_write; });
+    };
+
+    backend->on_read = [&](tr_torrent_id_t /*tor_id*/, tr_byte_span_t /*byte_span*/)
+    {
+        auto lock = std::unique_lock{ mutex };
+        ++active_readers;
+        ++readers_reached;
+        max_active_readers = std::max(max_active_readers, active_readers);
+        cv.notify_all();
+        cv.wait_for(lock, std::chrono::seconds{ 2 }, [&]() { return readers_reached >= 2; });
+        --active_readers;
+    };
+
+    auto local_data = tr::LocalData{ std::move(backend), 4U };
+    auto write_data = std::make_unique<tr::LocalData::BlockData>(AsyncStubBackend::PieceSize, uint8_t{ 0x22U });
+    local_data.write(1, { .begin = 0U, .end = AsyncStubBackend::PieceSize }, std::move(write_data), {});
+
+    {
+        auto lock = std::unique_lock{ mutex };
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds{ 5 }, [&]() { return write_entered; }));
+    }
+
+    auto reads_done = std::atomic<int>{ 0 };
+    for (int i = 0; i < 3; ++i)
+    {
+        local_data.read(
+            1,
+            { .begin = 0U, .end = AsyncStubBackend::PieceSize },
+            [&reads_done](tr_torrent_id_t, tr_byte_span_t, tr_error const& error, auto)
+            {
+                EXPECT_FALSE(error);
+                reads_done.fetch_add(1);
+            });
+    }
+
+    // Give idle workers time to inspect the blocked queue and park on worker_cv_.
+    std::this_thread::sleep_for(std::chrono::milliseconds{ 20 });
+
+    {
+        auto const lock = std::scoped_lock{ mutex };
+        release_write = true;
+    }
+    cv.notify_all();
+
+    local_data.shutdown();
+
+    EXPECT_EQ(3, reads_done.load());
+    EXPECT_GE(max_active_readers, 2);
+}
+
+TEST(LocalData, SupportsConcurrentFileIoMatchesPlatform)
+{
+#if defined(__linux__) || defined(__APPLE__)
+    EXPECT_TRUE(tr::LocalData::supports_concurrent_file_io());
+#elif defined(_WIN32)
+    EXPECT_FALSE(tr::LocalData::supports_concurrent_file_io());
+#endif
+}
