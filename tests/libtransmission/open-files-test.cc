@@ -5,10 +5,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstddef> // size_t
 #include <cstdint> // uint64_t
 #include <string_view>
+#include <thread>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -205,4 +208,121 @@ TEST_F(OpenFilesTest, closesLeastRecentlyUsedFile)
     std::ranges::sort(sorted);
     EXPECT_EQ(sorted, results);
     EXPECT_GT(std::ranges::count(results, true), 0);
+}
+
+TEST_F(OpenFilesTest, concurrentAcquireAndEviction)
+{
+    static constexpr auto TorId = tr_torrent_id_t{ 0 };
+    static constexpr int FileCount = 120;
+    static constexpr size_t FileSize = 64U;
+    static constexpr int ThreadCount = 4;
+    static constexpr int Iterations = 500;
+
+    auto filenames = std::vector<std::string>{};
+    filenames.reserve(FileCount);
+    for (int i = 0; i < FileCount; ++i)
+    {
+        auto filename = tr_pathbuf{ sandboxDir(), fmt::format("/concurrent-{:d}.bin"sv, i) };
+        auto init_buf = std::array<uint8_t, FileSize>{};
+        for (size_t b = 0; b < 4U; ++b)
+        {
+            init_buf[b] = static_cast<uint8_t>((i * 13 + static_cast<int>(b) * 7 + 3) & 0xFF);
+        }
+        createFileWithContents(filename, std::data(init_buf), std::size(init_buf));
+        filenames.emplace_back(filename.sv());
+    }
+
+    auto failures = std::atomic<int>{ 0 };
+    auto threads = std::vector<std::thread>{};
+    threads.reserve(ThreadCount);
+
+    for (int tid = 0; tid < ThreadCount; ++tid)
+    {
+        threads.emplace_back(
+            [&, tid]()
+            {
+                for (int iter = 0; iter < Iterations; ++iter)
+                {
+                    auto const file_idx = static_cast<tr_file_index_t>((tid * 37 + iter * 17) % FileCount);
+                    auto const writable = (iter % 3) != 0;
+                    auto handle = session_->openFiles().acquire(
+                        TorId,
+                        file_idx,
+                        writable,
+                        filenames[file_idx],
+                        tr_file_preallocation::None,
+                        FileSize);
+                    if (!handle)
+                    {
+                        failures.fetch_add(1);
+                        continue;
+                    }
+
+                    auto header = std::array<uint8_t, 4>{};
+                    auto n_read = uint64_t{};
+                    if (!tr_sys_file_read_at(*handle, std::data(header), std::size(header), 0U, &n_read) ||
+                        n_read != std::size(header))
+                    {
+                        failures.fetch_add(1);
+                        continue;
+                    }
+
+                    for (size_t b = 0; b < 4U; ++b)
+                    {
+                        auto const expected = static_cast<uint8_t>((static_cast<int>(file_idx) * 13 + static_cast<int>(b) * 7 + 3) & 0xFF);
+                        if (header[b] != expected)
+                        {
+                            failures.fetch_add(1);
+                        }
+                    }
+
+                    if (writable)
+                    {
+                        auto const marker = static_cast<uint8_t>((iter + 1) & 0xFF);
+                        auto const payload = std::array<uint8_t, 4>{ marker, marker, marker, marker };
+                        auto const offset = uint64_t{ 4U } + uint64_t{ static_cast<unsigned>(tid) } * 4U;
+                        auto n_written = uint64_t{};
+                        if (!tr_sys_file_write_at(*handle, std::data(payload), std::size(payload), offset, &n_written) ||
+                            n_written != std::size(payload))
+                        {
+                            failures.fetch_add(1);
+                        }
+                    }
+
+                    handle = {};
+
+                    if ((iter % 25) == 0)
+                    {
+                        session_->openFiles().close_file(TorId, file_idx);
+                    }
+                }
+            });
+    }
+
+    for (auto& thread : threads)
+    {
+        thread.join();
+    }
+
+    EXPECT_EQ(0, failures.load());
+
+    for (int i = 0; i < FileCount; ++i)
+    {
+        auto handle = session_->openFiles().acquire(
+            TorId,
+            static_cast<tr_file_index_t>(i),
+            false,
+            filenames[i],
+            tr_file_preallocation::None,
+            FileSize);
+        ASSERT_TRUE(handle);
+        auto header = std::array<uint8_t, 4>{};
+        auto n_read = uint64_t{};
+        ASSERT_TRUE(tr_sys_file_read_at(*handle, std::data(header), std::size(header), 0U, &n_read));
+        ASSERT_EQ(std::size(header), n_read);
+        for (size_t b = 0; b < 4U; ++b)
+        {
+            EXPECT_EQ(static_cast<uint8_t>((i * 13 + static_cast<int>(b) * 7 + 3) & 0xFF), header[b]);
+        }
+    }
 }

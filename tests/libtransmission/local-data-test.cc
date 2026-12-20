@@ -4,9 +4,18 @@
 // License text can be found in the licenses/ folder.
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string_view>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -247,6 +256,414 @@ TEST(LocalData, AdminOperationsDelegate)
 
     local_data.close_all();
     EXPECT_TRUE(raw_backend->close_all_called);
+
+    local_data.shutdown();
+}
+
+namespace
+{
+
+class AsyncStubBackend final : public tr::LocalData::Backend
+{
+public:
+    static constexpr uint64_t PieceSize = 64U;
+
+    std::function<void(tr_torrent_id_t, tr_byte_span_t)> on_write;
+    std::function<void(tr_torrent_id_t, tr_byte_span_t)> on_read;
+    std::function<void(tr_torrent_id_t, tr_piece_index_t)> on_test_piece;
+    std::function<void(tr_torrent_id_t)> on_close_torrent;
+
+    [[nodiscard]] tr_byte_span_t piece_byte_span([[maybe_unused]] tr_torrent_id_t tor_id, tr_piece_index_t piece)
+        const override
+    {
+        auto const begin = uint64_t{ piece } * PieceSize;
+        return { .begin = begin, .end = begin + PieceSize };
+    }
+
+    [[nodiscard]] tr_error_code_t read(
+        tr_torrent_id_t tor_id,
+        tr_byte_span_t byte_span,
+        tr::LocalData::BlockData& setme) override
+    {
+        if (on_read)
+        {
+            on_read(tor_id, byte_span);
+        }
+
+        auto const lock = std::scoped_lock{ mutex_ };
+        auto const len = static_cast<size_t>(byte_span.end - byte_span.begin);
+        setme.resize(len);
+        for (size_t i = 0; i < len; ++i)
+        {
+            auto const pos = static_cast<size_t>(byte_span.begin) + i;
+            setme[i] = pos < std::size(storage_) ? storage_[pos] : uint8_t{ 0U };
+        }
+        return 0;
+    }
+
+    [[nodiscard]] tr_error_code_t test_piece(
+        tr_torrent_id_t tor_id,
+        tr_piece_index_t piece,
+        tr_sha1_digest_t& setme_hash) override
+    {
+        if (on_test_piece)
+        {
+            on_test_piece(tor_id, piece);
+        }
+
+        auto const span = piece_byte_span(tor_id, piece);
+        auto sha = tr_sha1{};
+        auto const lock = std::scoped_lock{ mutex_ };
+        auto buf = std::vector<uint8_t>(static_cast<size_t>(span.end - span.begin), 0U);
+        for (size_t i = 0; i < std::size(buf); ++i)
+        {
+            auto const pos = static_cast<size_t>(span.begin) + i;
+            if (pos < std::size(storage_))
+            {
+                buf[i] = storage_[pos];
+            }
+        }
+        sha.add(std::data(buf), std::size(buf));
+        setme_hash = sha.finish();
+        return 0;
+    }
+
+    [[nodiscard]] tr_error_code_t write(
+        tr_torrent_id_t tor_id,
+        tr_byte_span_t byte_span,
+        tr::LocalData::BlockData const& data) override
+    {
+        if (on_write)
+        {
+            on_write(tor_id, byte_span);
+        }
+
+        auto const lock = std::scoped_lock{ mutex_ };
+        auto const end = static_cast<size_t>(byte_span.end);
+        if (end > std::size(storage_))
+        {
+            storage_.resize(end, 0U);
+        }
+        std::copy(std::begin(data), std::end(data), std::begin(storage_) + static_cast<ptrdiff_t>(byte_span.begin));
+        return 0;
+    }
+
+    [[nodiscard]] tr_error_code_t move(
+        [[maybe_unused]] tr_torrent_id_t id,
+        [[maybe_unused]] std::string_view old_parent,
+        [[maybe_unused]] std::string_view parent,
+        [[maybe_unused]] std::string_view parent_name) override
+    {
+        return 0;
+    }
+
+    [[nodiscard]] tr_error_code_t remove(
+        [[maybe_unused]] tr_torrent_id_t id,
+        [[maybe_unused]] tr_torrent_remove_func remove_func) override
+    {
+        return 0;
+    }
+
+    void rename(
+        [[maybe_unused]] tr_torrent_id_t id,
+        [[maybe_unused]] std::string_view oldpath,
+        [[maybe_unused]] std::string_view newname,
+        [[maybe_unused]] tr_torrent_rename_done_func callback) override
+    {
+    }
+
+    void close_all() override
+    {
+    }
+
+    void close_torrent(tr_torrent_id_t tor_id) override
+    {
+        if (on_close_torrent)
+        {
+            on_close_torrent(tor_id);
+        }
+    }
+
+    void close_file([[maybe_unused]] tr_torrent_id_t tor_id, [[maybe_unused]] tr_file_index_t file_num) override
+    {
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<uint8_t> storage_;
+};
+
+} // namespace
+
+TEST(LocalData, AsyncWriteThenTestPieceOrdering)
+{
+    auto backend = std::make_unique<AsyncStubBackend>();
+    auto writes_done = std::atomic<int>{ 0 };
+    auto writes_seen_by_test = std::atomic<int>{ -1 };
+
+    backend->on_write = [&writes_done](tr_torrent_id_t /*tor_id*/, tr_byte_span_t /*byte_span*/)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds{ 15 });
+        writes_done.fetch_add(1);
+    };
+    backend->on_test_piece = [&writes_done, &writes_seen_by_test](tr_torrent_id_t /*tor_id*/, tr_piece_index_t /*piece*/)
+    {
+        writes_seen_by_test.store(writes_done.load());
+    };
+
+    auto local_data = tr::LocalData{ std::move(backend), 4U };
+
+    auto expected_piece = std::vector<uint8_t>(AsyncStubBackend::PieceSize);
+    for (size_t i = 0; i < std::size(expected_piece); ++i)
+    {
+        expected_piece[i] = static_cast<uint8_t>((i * 7U + 3U) & 0xFFU);
+    }
+    auto const expected_hash = tr_sha1::digest(std::string_view{
+        reinterpret_cast<char const*>(std::data(expected_piece)),
+        std::size(expected_piece) });
+
+    auto chunk1 = std::make_unique<tr::LocalData::BlockData>();
+    chunk1->assign(std::begin(expected_piece), std::begin(expected_piece) + 32);
+    auto chunk2 = std::make_unique<tr::LocalData::BlockData>();
+    chunk2->assign(std::begin(expected_piece) + 32, std::end(expected_piece));
+
+    auto test_called = std::atomic<bool>{ false };
+    auto got_hash = std::optional<tr_sha1_digest_t>{};
+
+    local_data.write(1, { .begin = 0U, .end = 32U }, std::move(chunk1), {});
+    local_data.write(1, { .begin = 32U, .end = 64U }, std::move(chunk2), {});
+    local_data.test_piece(
+        1,
+        0,
+        [&test_called, &got_hash](
+            tr_torrent_id_t tor_id,
+            tr_piece_index_t piece,
+            tr_error const& error,
+            std::optional<tr_sha1_digest_t> hash)
+        {
+            EXPECT_EQ(1, tor_id);
+            EXPECT_EQ(0U, piece);
+            EXPECT_FALSE(error);
+            got_hash = hash;
+            test_called.store(true);
+        });
+
+    local_data.shutdown();
+
+    EXPECT_TRUE(test_called.load());
+    EXPECT_EQ(2, writes_seen_by_test.load());
+    ASSERT_TRUE(got_hash.has_value());
+    EXPECT_EQ(expected_hash, *got_hash);
+}
+
+TEST(LocalData, AsyncWorkRunsInParallelAcrossWorkers)
+{
+    auto backend = std::make_unique<AsyncStubBackend>();
+    auto mutex = std::mutex{};
+    auto cv = std::condition_variable{};
+    auto active = 0;
+    auto max_active = 0;
+    auto reached = 0;
+    auto threads = std::set<std::thread::id>{};
+
+    backend->on_read = [&](tr_torrent_id_t /*tor_id*/, tr_byte_span_t /*byte_span*/)
+    {
+        auto lock = std::unique_lock{ mutex };
+        threads.insert(std::this_thread::get_id());
+        ++active;
+        ++reached;
+        max_active = std::max(max_active, active);
+        cv.notify_all();
+        cv.wait_for(lock, std::chrono::milliseconds{ 500 }, [&]() { return reached >= 2; });
+        --active;
+    };
+
+    auto local_data = tr::LocalData{ std::move(backend), 4U };
+    auto reads_done = std::atomic<int>{ 0 };
+
+    for (uint64_t i = 0; i < 4U; ++i)
+    {
+        auto const begin = i * AsyncStubBackend::PieceSize;
+        local_data.read(
+            1,
+            { .begin = begin, .end = begin + 4U },
+            [&reads_done](tr_torrent_id_t, tr_byte_span_t, tr_error const& error, auto)
+            {
+                EXPECT_FALSE(error);
+                reads_done.fetch_add(1);
+            });
+    }
+
+    local_data.shutdown();
+
+    EXPECT_EQ(4, reads_done.load());
+    EXPECT_GE(max_active, 2);
+    EXPECT_GE(std::size(threads), 2U);
+}
+
+TEST(LocalData, EnqueuedWriteBytesTracksInFlightWrites)
+{
+    auto backend = std::make_unique<AsyncStubBackend>();
+    auto mutex = std::mutex{};
+    auto cv = std::condition_variable{};
+    auto entered = false;
+    auto release = false;
+
+    backend->on_write = [&](tr_torrent_id_t /*tor_id*/, tr_byte_span_t /*byte_span*/)
+    {
+        auto lock = std::unique_lock{ mutex };
+        entered = true;
+        cv.notify_all();
+        cv.wait(lock, [&]() { return release; });
+    };
+
+    auto const baseline = tr::LocalData::enqueued_write_bytes();
+    auto local_data = tr::LocalData{ std::move(backend), 2U };
+
+    static constexpr size_t WriteLen = 1024U;
+    auto data = std::make_unique<tr::LocalData::BlockData>(WriteLen, uint8_t{ 0x5AU });
+    local_data.write(1, { .begin = 0U, .end = WriteLen }, std::move(data), {});
+
+    {
+        auto lock = std::unique_lock{ mutex };
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds{ 5 }, [&]() { return entered; }));
+        EXPECT_EQ(WriteLen, local_data.pending_write_bytes());
+        EXPECT_GE(tr::LocalData::enqueued_write_bytes(), baseline + WriteLen);
+        release = true;
+    }
+    cv.notify_all();
+
+    local_data.shutdown();
+
+    EXPECT_EQ(0U, local_data.pending_write_bytes());
+    EXPECT_EQ(baseline, tr::LocalData::enqueued_write_bytes());
+}
+
+TEST(LocalData, CloseTorrentAndShutdownDrainInFlightOps)
+{
+    auto backend = std::make_unique<AsyncStubBackend>();
+    auto writes_done = std::atomic<int>{ 0 };
+    auto writes_at_close = std::atomic<int>{ -1 };
+
+    backend->on_write = [&writes_done](tr_torrent_id_t /*tor_id*/, tr_byte_span_t /*byte_span*/)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds{ 20 });
+        writes_done.fetch_add(1);
+    };
+    backend->on_close_torrent = [&writes_done, &writes_at_close](tr_torrent_id_t tor_id)
+    {
+        EXPECT_EQ(5, tor_id);
+        writes_at_close.store(writes_done.load());
+    };
+
+    auto local_data = tr::LocalData{ std::move(backend), 4U };
+
+    auto c1 = std::make_unique<tr::LocalData::BlockData>(16U, uint8_t{ 1U });
+    auto c2 = std::make_unique<tr::LocalData::BlockData>(16U, uint8_t{ 2U });
+    local_data.write(5, { .begin = 0U, .end = 16U }, std::move(c1), {});
+    local_data.write(5, { .begin = 64U, .end = 80U }, std::move(c2), {});
+    local_data.close_torrent(5);
+
+    EXPECT_EQ(2, writes_at_close.load());
+
+    auto completions = std::atomic<int>{ 0 };
+    auto c3 = std::make_unique<tr::LocalData::BlockData>(16U, uint8_t{ 3U });
+    auto c4 = std::make_unique<tr::LocalData::BlockData>(16U, uint8_t{ 4U });
+    local_data.write(
+        5,
+        { .begin = 0U, .end = 16U },
+        std::move(c3),
+        [&completions](tr_torrent_id_t, tr_byte_span_t, tr_error const& error)
+        {
+            EXPECT_FALSE(error);
+            completions.fetch_add(1);
+        });
+    local_data.write(
+        5,
+        { .begin = 64U, .end = 80U },
+        std::move(c4),
+        [&completions](tr_torrent_id_t, tr_byte_span_t, tr_error const& error)
+        {
+            EXPECT_FALSE(error);
+            completions.fetch_add(1);
+        });
+
+    local_data.shutdown();
+    EXPECT_EQ(2, completions.load());
+}
+
+TEST(LocalData, PostCallbackDispatchesCompletions)
+{
+    auto mutex = std::mutex{};
+    auto cv = std::condition_variable{};
+    auto posted = std::deque<std::function<void()>>{};
+
+    auto post_cb = [&](std::function<void()> fn)
+    {
+        {
+            auto const lock = std::scoped_lock{ mutex };
+            posted.push_back(std::move(fn));
+        }
+        cv.notify_all();
+    };
+
+    auto backend = std::make_unique<AsyncStubBackend>();
+    auto local_data = tr::LocalData{ std::move(backend), 2U, post_cb };
+
+    auto const main_tid = std::this_thread::get_id();
+    auto read_done = std::atomic<bool>{ false };
+    auto write_done = std::atomic<bool>{ false };
+    auto read_tid = std::thread::id{};
+    auto write_tid = std::thread::id{};
+
+    auto data = std::make_unique<tr::LocalData::BlockData>(8U, uint8_t{ 0xABU });
+    local_data.write(
+        1,
+        { .begin = 0U, .end = 8U },
+        std::move(data),
+        [&](tr_torrent_id_t, tr_byte_span_t, tr_error const& error)
+        {
+            EXPECT_FALSE(error);
+            write_tid = std::this_thread::get_id();
+            write_done.store(true);
+        });
+    local_data.read(
+        1,
+        { .begin = 64U, .end = 72U },
+        [&](tr_torrent_id_t, tr_byte_span_t, tr_error const& error, auto)
+        {
+            EXPECT_FALSE(error);
+            read_tid = std::this_thread::get_id();
+            read_done.store(true);
+        });
+
+    {
+        auto lock = std::unique_lock{ mutex };
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds{ 5 }, [&]() { return std::size(posted) >= 2U; }));
+    }
+
+    EXPECT_FALSE(read_done.load());
+    EXPECT_FALSE(write_done.load());
+
+    while (true)
+    {
+        auto fn = std::function<void()>{};
+        {
+            auto const lock = std::scoped_lock{ mutex };
+            if (std::empty(posted))
+            {
+                break;
+            }
+            fn = std::move(posted.front());
+            posted.pop_front();
+        }
+        fn();
+    }
+
+    EXPECT_TRUE(read_done.load());
+    EXPECT_TRUE(write_done.load());
+    EXPECT_EQ(main_tid, read_tid);
+    EXPECT_EQ(main_tid, write_tid);
 
     local_data.shutdown();
 }

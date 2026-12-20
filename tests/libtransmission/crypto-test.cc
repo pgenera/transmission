@@ -12,11 +12,13 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include <libtransmission/peer-mse.h>
 #include <libtransmission/crypto-utils.h>
+#include <libtransmission/tr-arc4.h>
 #include <libtransmission/tr-macros.h>
 #include <libtransmission/string-utils.h>
 
@@ -309,4 +311,99 @@ TEST(Crypto, base64)
         }
         EXPECT_EQ(buf, tr_base64_decode(tr_base64_encode(buf)));
     }
+}
+
+namespace
+{
+template<size_t N>
+std::string toHex(std::array<std::byte, N> const& bytes)
+{
+    static constexpr char Hex[] = "0123456789abcdef";
+    auto out = std::string{};
+    out.reserve(N * 2U);
+    for (auto const b : bytes)
+    {
+        auto const v = static_cast<unsigned>(b);
+        out.push_back(Hex[(v >> 4U) & 0xFU]);
+        out.push_back(Hex[v & 0xFU]);
+    }
+    return out;
+}
+} // namespace
+
+TEST(Crypto, dhKnownVectors)
+{
+    using MseDh = tr_message_stream_encryption::DH;
+
+    // Small private key exercises leading-zero padding in 768-bit big-endian output.
+    static constexpr auto Priv1 = MseDh::private_key_bigend_t{
+        std::byte{ 0x00U }, std::byte{ 0x00U }, std::byte{ 0x00U }, std::byte{ 0x00U }, std::byte{ 0x00U },
+        std::byte{ 0x00U }, std::byte{ 0x00U }, std::byte{ 0x00U }, std::byte{ 0x00U }, std::byte{ 0x00U },
+        std::byte{ 0x00U }, std::byte{ 0x00U }, std::byte{ 0x00U }, std::byte{ 0x00U }, std::byte{ 0x00U },
+        std::byte{ 0x00U }, std::byte{ 0x00U }, std::byte{ 0x00U }, std::byte{ 0x00U }, std::byte{ 0x05U },
+    };
+    static constexpr auto Priv2 = MseDh::private_key_bigend_t{
+        std::byte{ 0x01U }, std::byte{ 0x02U }, std::byte{ 0x03U }, std::byte{ 0x04U }, std::byte{ 0x05U },
+        std::byte{ 0x06U }, std::byte{ 0x07U }, std::byte{ 0x08U }, std::byte{ 0x09U }, std::byte{ 0x0AU },
+        std::byte{ 0x0BU }, std::byte{ 0x0CU }, std::byte{ 0x0DU }, std::byte{ 0x0EU }, std::byte{ 0x0FU },
+        std::byte{ 0x10U }, std::byte{ 0x11U }, std::byte{ 0x12U }, std::byte{ 0x13U }, std::byte{ 0x14U },
+    };
+
+    static constexpr auto ExpectedPub1 =
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000020"sv;
+    static constexpr auto ExpectedPub2 =
+        "96e112dab29e8c5272accb9b17b26887ce54a144a4e3b697c7d159b7a817e556"
+        "b0918db2b4c658e02a87f7e5fb14b18a553e084cbf3dad2d30f16596ccb982d4"
+        "06258c61b30c5c1dae2ddc60bdbd48d79896312aad63238c39e1a633821eb693"sv;
+    static constexpr auto ExpectedSecret =
+        "8e85486b9f17532500c139ec02396179cdf4e4092875218d628b87d1e5697bbd"
+        "78d8414c9ac5bfc54b008328d4be8dfd7559afef12ee9cb1e68a8c32fd006b66"
+        "2400da53d59c4ad6d336fafb997f53851e8caf8af6f5cbec051b5ff538588728"sv;
+
+    auto dh1 = MseDh{ Priv1 };
+    auto dh2 = MseDh{ Priv2 };
+    EXPECT_EQ(ExpectedPub1, toHex(dh1.publicKey()));
+    EXPECT_EQ(ExpectedPub2, toHex(dh2.publicKey()));
+
+    dh1.setPeerPublicKey(dh2.publicKey());
+    dh2.setPeerPublicKey(dh1.publicKey());
+    EXPECT_EQ(ExpectedSecret, toHex(dh1.secret()));
+    EXPECT_EQ(ExpectedSecret, toHex(dh2.secret()));
+}
+
+TEST(Crypto, arc4Vectors)
+{
+    auto check_vector = [](std::string_view key, std::string_view plaintext, std::vector<uint8_t> const& expected)
+    {
+        auto rc4 = tr_arc4{ std::data(key), std::size(key) };
+        auto out = std::vector<uint8_t>(std::size(plaintext));
+        rc4.process(reinterpret_cast<uint8_t const*>(std::data(plaintext)), std::size(plaintext), std::data(out));
+        EXPECT_EQ(expected, out);
+
+        auto inplace = std::vector<uint8_t>(std::begin(plaintext), std::end(plaintext));
+        auto rc4_inplace = tr_arc4{ std::data(key), std::size(key) };
+        rc4_inplace.process(std::data(inplace), std::size(inplace), std::data(inplace));
+        EXPECT_EQ(expected, inplace);
+    };
+
+    check_vector("Key"sv, "Plaintext"sv, { 0xBB, 0xF3, 0x16, 0xE8, 0xD9, 0x40, 0xAF, 0x0A, 0xD3 });
+    check_vector("Wiki"sv, "pedia"sv, { 0x10, 0x21, 0xBF, 0x04, 0x20 });
+
+    static constexpr auto Key = "discard-key"sv;
+    auto zeros = std::vector<uint8_t>(1024U, 0U);
+    auto skipped = std::vector<uint8_t>(1024U, 0U);
+    auto tail_a = std::vector<uint8_t>(64U, 0x42U);
+    auto tail_b = std::vector<uint8_t>(64U, 0x42U);
+
+    auto rc4_a = tr_arc4{ std::data(Key), std::size(Key) };
+    rc4_a.discard(std::size(zeros));
+    rc4_a.process(std::data(tail_a), std::size(tail_a), std::data(tail_a));
+
+    auto rc4_b = tr_arc4{ std::data(Key), std::size(Key) };
+    rc4_b.process(std::data(zeros), std::size(zeros), std::data(skipped));
+    rc4_b.process(std::data(tail_b), std::size(tail_b), std::data(tail_b));
+
+    EXPECT_EQ(tail_b, tail_a);
 }
