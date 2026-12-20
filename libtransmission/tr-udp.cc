@@ -5,6 +5,7 @@
 #include <array>
 #include <cerrno>
 #include <cstddef>
+#include <memory>
 #include <string>
 
 #ifdef _WIN32
@@ -84,25 +85,145 @@ void set_socket_buffers(tr_socket_t fd, bool large)
     }
 }
 
-void event_callback(evutil_socket_t s, [[maybe_unused]] short type, void* vsession)
+void dispatch_packet(
+    tr_session* const session,
+    unsigned char* const buf,
+    size_t const n_read,
+    sockaddr* const from_sa,
+    socklen_t const fromlen,
+    bool& got_utp_packet)
 {
-    TR_ASSERT(vsession != nullptr);
-    TR_ASSERT(type == EV_READ);
-
-    auto buf = std::array<unsigned char, 8192>{};
-    auto from = sockaddr_storage{};
-    auto fromlen = socklen_t{ sizeof(from) };
-    auto* const from_sa = reinterpret_cast<sockaddr*>(&from);
-    auto* const session = static_cast<tr_session*>(vsession);
-    auto got_utp_packet = false;
-
     auto const from_str = [from_sa]
     {
         return tr_socket_address::from_sockaddr(from_sa).value_or(tr_socket_address{}).display_name();
     };
 
+    // Since most packets we receive here are µTP, make quick inline
+    // checks for the other protocols. The logic is as follows:
+    // - all DHT packets start with 'd' (100)
+    // - all UDP tracker packets start with a 32-bit (!) "action", which
+    //   is between 0 and 3
+    // - the above cannot be µTP packets, since these start with a 4-bit
+    //   "type" between 0 and 4, followed by a 4-bit version number (1)
+    if (buf[0] == 'd')
+    {
+        if (session->dht_)
+        {
+            buf[n_read] = '\0'; // libdht requires zero-terminated messages
+            session->dht_->handle_message(buf, n_read, from_sa, fromlen);
+        }
+    }
+    else if (n_read >= 8 && buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] <= 3)
+    {
+        if (!session->announcer_udp_->handle_message(buf, n_read, from_sa, fromlen))
+        {
+            tr_logAddTrace(fmt::format("{} Couldn't parse UDP tracker packet.", from_str()));
+        }
+    }
+    else if (session->allowsUTP() && session->utp_context != nullptr)
+    {
+        if (tr_utp_packet(buf, n_read, from_sa, fromlen, session))
+        {
+            got_utp_packet = true;
+        }
+        else
+        {
+            tr_logAddTrace(
+                fmt::format(
+                    "{} Unexpected UDP packet... len {} [{}]",
+                    from_str(),
+                    n_read,
+                    tr_base64_encode({ reinterpret_cast<char const*>(buf), n_read })));
+        }
+    }
+}
+
+void event_callback(evutil_socket_t s, [[maybe_unused]] short type, void* vsession)
+{
+    TR_ASSERT(vsession != nullptr);
+    TR_ASSERT(type == EV_READ);
+
+    auto* const session = static_cast<tr_session*>(vsession);
+    auto got_utp_packet = false;
+
+#if defined(__linux__) && defined(MSG_WAITFORONE)
+    static constexpr size_t BatchSize = 32U;
+    static constexpr size_t BufSize = 8192U;
+
+    struct UdpBatch
+    {
+        std::array<std::array<unsigned char, BufSize>, BatchSize> bufs{};
+        std::array<sockaddr_storage, BatchSize> addrs{};
+        std::array<iovec, BatchSize> iovs{};
+        std::array<mmsghdr, BatchSize> msgs{};
+
+        UdpBatch() noexcept
+        {
+            for (size_t i = 0; i < BatchSize; ++i)
+            {
+                iovs[i].iov_base = bufs[i].data();
+                iovs[i].iov_len = BufSize - 1U;
+                msgs[i].msg_hdr.msg_name = &addrs[i];
+                msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+                msgs[i].msg_hdr.msg_iov = &iovs[i];
+                msgs[i].msg_hdr.msg_iovlen = 1U;
+            }
+        }
+    };
+
+    thread_local auto batch = std::make_unique<UdpBatch>();
+
     for (;;)
     {
+        for (size_t i = 0; i < BatchSize; ++i)
+        {
+            batch->msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+        }
+
+        auto const n_msgs = recvmmsg(s, batch->msgs.data(), static_cast<unsigned int>(BatchSize), MSG_DONTWAIT, nullptr);
+        if (n_msgs <= 0)
+        {
+            break;
+        }
+
+        for (int i = 0; i < n_msgs; ++i)
+        {
+            auto const n_read = static_cast<size_t>(batch->msgs[i].msg_len);
+            if (n_read == 0U)
+            {
+                continue;
+            }
+
+            dispatch_packet(
+                session,
+                batch->bufs[i].data(),
+                n_read,
+                reinterpret_cast<sockaddr*>(&batch->addrs[i]),
+                batch->msgs[i].msg_hdr.msg_namelen,
+                got_utp_packet);
+        }
+
+        if (n_msgs < static_cast<int>(BatchSize))
+        {
+            break;
+        }
+    }
+
+    if (got_utp_packet)
+    {
+        // To reduce protocol overhead, we wait until we've read all UDP packets
+        // we can, then send one ACK for each µTP socket that received packet(s).
+        tr_utp_issue_deferred_acks(session);
+    }
+#else
+    auto buf = std::array<unsigned char, 8192>{};
+    auto from = sockaddr_storage{};
+    auto fromlen = socklen_t{ sizeof(from) };
+    auto* const from_sa = reinterpret_cast<sockaddr*>(&from);
+
+    for (;;)
+    {
+        fromlen = sizeof(from);
         auto const n_read = recvfrom(s, reinterpret_cast<char*>(std::data(buf)), std::size(buf) - 1, 0, from_sa, &fromlen);
         if (n_read <= 0)
         {
@@ -115,45 +236,9 @@ void event_callback(evutil_socket_t s, [[maybe_unused]] short type, void* vsessi
             return;
         }
 
-        // Since most packets we receive here are µTP, make quick inline
-        // checks for the other protocols. The logic is as follows:
-        // - all DHT packets start with 'd' (100)
-        // - all UDP tracker packets start with a 32-bit (!) "action", which
-        //   is between 0 and 3
-        // - the above cannot be µTP packets, since these start with a 4-bit
-        //   "type" between 0 and 4, followed by a 4-bit version number (1)
-        if (buf[0] == 'd')
-        {
-            if (session->dht_)
-            {
-                buf[n_read] = '\0'; // libdht requires zero-terminated messages
-                session->dht_->handle_message(std::data(buf), n_read, from_sa, fromlen);
-            }
-        }
-        else if (n_read >= 8 && buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] <= 3)
-        {
-            if (!session->announcer_udp_->handle_message(std::data(buf), n_read, from_sa, fromlen))
-            {
-                tr_logAddTrace(fmt::format("{} Couldn't parse UDP tracker packet.", from_str()));
-            }
-        }
-        else if (session->allowsUTP() && session->utp_context != nullptr)
-        {
-            if (tr_utp_packet(std::data(buf), n_read, from_sa, fromlen, session))
-            {
-                got_utp_packet = true;
-            }
-            else
-            {
-                tr_logAddTrace(
-                    fmt::format(
-                        "{} Unexpected UDP packet... len {} [{}]",
-                        from_str(),
-                        n_read,
-                        tr_base64_encode({ reinterpret_cast<char const*>(std::data(buf)), static_cast<size_t>(n_read) })));
-            }
-        }
+        dispatch_packet(session, std::data(buf), static_cast<size_t>(n_read), from_sa, fromlen, got_utp_packet);
     }
+#endif
 }
 } // namespace
 

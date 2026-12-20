@@ -49,18 +49,45 @@ public:
 
     constexpr void process(uint8_t const* const src, size_t n_bytes, uint8_t* const tgt)
     {
-        for (size_t i = 0; i != n_bytes; ++i)
+        auto* const s = s_.data();
+        auto i = i_;
+        auto j = j_;
+
+        for (size_t k = 0; k != n_bytes; ++k)
         {
-            tgt[i] = src[i] ^ arc4_next();
+            i = static_cast<uint8_t>(i + 1U);
+            j = static_cast<uint8_t>(j + s[i]);
+
+            auto const si = s[i];
+            auto const sj = s[j];
+            s[i] = sj;
+            s[j] = si;
+
+            tgt[k] = src[k] ^ s[static_cast<uint8_t>(si + sj)];
         }
+
+        i_ = i;
+        j_ = j;
     }
 
     constexpr void discard(size_t length)
     {
+        auto* const s = s_.data();
+        auto i = i_;
+        auto j = j_;
+
         while (length-- > 0)
         {
-            arc4_next();
+            i = static_cast<uint8_t>(i + 1U);
+            j = static_cast<uint8_t>(j + s[i]);
+
+            auto const si = s[i];
+            s[i] = s[j];
+            s[j] = si;
         }
+
+        i_ = i;
+        j_ = j;
     }
 
 private:
@@ -69,16 +96,6 @@ private:
         auto const tmp = s_[i];
         s_[i] = s_[j];
         s_[j] = tmp;
-    }
-
-    constexpr uint8_t arc4_next()
-    {
-        i_ += 1;
-        j_ += s_[i_];
-
-        arc4_swap(i_, j_);
-
-        return s_[static_cast<uint8_t>(s_[i_] + s_[j_])];
     }
 
     std::array<uint8_t, 256> s_ = {};
