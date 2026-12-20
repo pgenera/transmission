@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm> // std::sort()
+#include <atomic>
 #include <cstddef>
 #include <cstdint> // uint64_t
 #include <functional>
@@ -112,7 +113,8 @@ public:
         std::string_view old_parent_in,
         std::string_view parent_in,
         std::string_view parent_name = "",
-        tr_error* error = nullptr) const;
+        tr_error* error = nullptr,
+        std::atomic<bool> const* cancel = nullptr) const;
 
     void remove(
         std::string_view parent_in,

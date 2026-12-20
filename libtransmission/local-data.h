@@ -9,6 +9,7 @@
 #error only libtransmission should #include this header.
 #endif
 
+#include <atomic>
 #include <cstddef> // size_t
 #include <cstdint> // uintX_t
 #include <functional>
@@ -46,6 +47,8 @@ public:
 
     using OnMove = std::function<void(tr_torrent_id_t, tr_error const& error)>;
 
+    using MoveHook = std::function<void(tr_torrent_id_t, std::atomic<bool> const*)>;
+
     static constexpr uint64_t WriteQueueSoftLimitBytes = 32U * 1024U * 1024U;
     static constexpr uint64_t WriteQueueHardLimitBytes = 64U * 1024U * 1024U;
 
@@ -82,6 +85,15 @@ public:
             std::string_view old_parent,
             std::string_view parent,
             std::string_view parent_name) = 0;
+        [[nodiscard]] virtual tr_error_code_t move(
+            tr_torrent_id_t id,
+            std::string_view old_parent,
+            std::string_view parent,
+            std::string_view parent_name,
+            std::atomic<bool> const* /*cancel*/)
+        {
+            return move(id, old_parent, parent, parent_name);
+        }
         [[nodiscard]] virtual tr_error_code_t remove(tr_torrent_id_t id, tr_torrent_remove_func remove_func) = 0;
         virtual void rename(
             tr_torrent_id_t id,
@@ -119,6 +131,8 @@ public:
         std::string_view parent,
         std::string_view parent_name,
         OnMove on_move);
+    void cancel_moves(tr_torrent_id_t tor_id);
+    void set_before_move_hook(MoveHook hook);
     void remove(tr_torrent_id_t id, tr_torrent_remove_func remove_func);
     void rename(tr_torrent_id_t id, std::string_view oldpath, std::string_view newname, tr_torrent_rename_done_func callback);
     void shutdown();

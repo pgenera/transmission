@@ -1863,6 +1863,16 @@ ReadResult tr_peerMsgsImpl::read_piece_data(MessageReader& payload)
         return { ReadState::Err, len };
     }
 
+    if (tor_.is_moving())
+    {
+        if (active_requests.test(block))
+        {
+            active_requests.unset(block);
+            publish(tr_peer_event::GotRejected(tor_.block_info(), block));
+        }
+        return { ReadState::Now, len };
+    }
+
     if (tor_.has_block(block) || tor_.is_block_write_pending(block))
     {
         logtrace(this, fmt::format("got completed block {:d} ({:d}:{:d}->{:d})", block, piece, offset, len));
@@ -2249,7 +2259,7 @@ void tr_peerMsgsImpl::check_request_timeout(time_t const now)
 {
     static constexpr size_t MaxInFlightReadsPerPeer = 16U;
 
-    if (std::empty(peer_requested_) || in_flight_reads_ >= MaxInFlightReadsPerPeer ||
+    if (tor_.is_moving() || std::empty(peer_requested_) || in_flight_reads_ >= MaxInFlightReadsPerPeer ||
         pending_read_bytes_ >= io_->get_write_buffer_space(now_msec))
     {
         return {};

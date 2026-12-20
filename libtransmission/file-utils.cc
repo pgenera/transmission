@@ -5,6 +5,7 @@
 
 #include "libtransmission/file-utils.h"
 
+#include <cerrno>
 #include <string_view>
 #include <vector>
 
@@ -132,12 +133,23 @@ bool tr_file_save(std::string_view filename, std::string_view contents, tr_error
     return true;
 }
 
-bool tr_file_move(std::string_view oldpath, std::string_view newpath, bool allow_copy, tr_error* error)
+bool tr_file_move(
+    std::string_view oldpath,
+    std::string_view newpath,
+    bool allow_copy,
+    tr_error* error,
+    std::atomic<bool> const* const cancel)
 {
     auto local_error = tr_error{};
     if (error == nullptr)
     {
         error = &local_error;
+    }
+
+    if (cancel != nullptr && cancel->load(std::memory_order_relaxed))
+    {
+        error->set_from_errno(ECANCELED);
+        return false;
     }
 
     // make sure the old file exists
@@ -180,7 +192,7 @@ bool tr_file_move(std::string_view oldpath, std::string_view newpath, bool allow
     }
 
     /* Otherwise, copy the file. */
-    if (!tr_sys_path_copy(oldpath, newpath, error))
+    if (!tr_sys_path_copy(oldpath, newpath, error, cancel))
     {
         error->prefix_message("Unable to copy: ");
         return false;

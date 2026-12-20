@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <iterator> // for std::data(), std::size()
 #include <string_view>
 #include <vector>
@@ -23,7 +24,12 @@ bool tr_file_read(std::string_view filename, std::vector<char>& contents, tr_err
  *
  * Creates the destination directory if it doesn't exist.
  */
-bool tr_file_move(std::string_view oldpath, std::string_view newpath, bool allow_copy, tr_error* error = nullptr);
+bool tr_file_move(
+    std::string_view oldpath,
+    std::string_view newpath,
+    bool allow_copy,
+    tr_error* error = nullptr,
+    std::atomic<bool> const* cancel = nullptr);
 
 bool tr_file_save(std::string_view filename, std::string_view contents, tr_error* error = nullptr);
 

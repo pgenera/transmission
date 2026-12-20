@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint> // uint64_t
 #include <ctime> // time_t
 #include <functional>
@@ -132,7 +133,11 @@ struct tr_sys_path_capacity
  *
  * @return `True` on success, `false` otherwise (with `error` set accordingly).
  */
-bool tr_sys_path_copy(std::string_view src_path, std::string_view dst_path, tr_error* error = nullptr);
+bool tr_sys_path_copy(
+    std::string_view src_path,
+    std::string_view dst_path,
+    tr_error* error = nullptr,
+    std::atomic<bool> const* cancel = nullptr);
 
 /**
  * @brief Portability wrapper for `stat()`.

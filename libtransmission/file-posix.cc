@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <climits> /* PATH_MAX */
 #include <cstdint> /* SIZE_MAX */
@@ -216,12 +217,27 @@ bool tr_sys_path_rename(std::string_view const src_path, std::string_view const 
 /* We try to do a fast (in-kernel) copy using a variety of non-portable system
  * calls. If the current implementation does not support in-kernel copying, we
  * use a user-space fallback instead. */
-bool tr_sys_path_copy(std::string_view const src_path, std::string_view const dst_path, tr_error* error)
+bool tr_sys_path_copy(
+    std::string_view const src_path,
+    std::string_view const dst_path,
+    tr_error* error,
+    std::atomic<bool> const* const cancel)
 {
     auto local_error = tr_error{};
     if (error == nullptr)
     {
         error = &local_error;
+    }
+
+    auto const is_cancelled = [cancel]() noexcept
+    {
+        return cancel != nullptr && cancel->load(std::memory_order_relaxed);
+    };
+
+    if (is_cancelled())
+    {
+        error->set_from_errno(ECANCELED);
+        return false;
     }
 
 #if defined(USE_COPYFILE)
@@ -264,6 +280,9 @@ bool tr_sys_path_copy(std::string_view const src_path, std::string_view const ds
         return false;
     }
 
+    static auto constexpr CancelChunkSize = uint64_t{ 4U * 1024U * 1024U };
+    auto const max_kernel_chunk = cancel != nullptr ? CancelChunkSize : std::min(uint64_t{ SSIZE_MAX }, uint64_t{ INT32_MAX });
+
     uint64_t file_size = info->size;
     int errno_cpy = 0; /* keep errno intact across copy attempts */
 
@@ -275,13 +294,24 @@ bool tr_sys_path_copy(std::string_view const src_path, std::string_view const ds
 
     while (file_size > 0U)
     {
-        size_t const chunk_size = std::min({ file_size, uint64_t{ SSIZE_MAX }, uint64_t{ INT32_MAX } });
+        if (is_cancelled())
+        {
+            errno_cpy = ECANCELED;
+            error->set_from_errno(ECANCELED);
+            break;
+        }
+
+        size_t const chunk_size = std::min(file_size, max_kernel_chunk);
         auto const copied = copy_file_range(in, nullptr, out, nullptr, chunk_size, 0);
 
         TR_ASSERT(copied == -1 || copied >= 0); /* -1 for error; some non-negative value otherwise. */
 
         if (copied == -1)
         {
+            if (errno == EINTR)
+            {
+                continue;
+            }
             errno_cpy = errno; /* remember me for later */
             if (errno != EXDEV) /* EXDEV is expected, don't log error */
             {
@@ -292,6 +322,13 @@ bool tr_sys_path_copy(std::string_view const src_path, std::string_view const ds
                 file_size = info->size; /* restore file_size for next fallback */
             }
             break; /* break copy */
+        }
+
+        if (copied == 0)
+        {
+            errno_cpy = EIO;
+            error->set_from_errno(EIO);
+            break;
         }
 
         TR_ASSERT(copied >= 0 && ((uint64_t)copied) <= file_size);
@@ -328,12 +365,23 @@ bool tr_sys_path_copy(std::string_view const src_path, std::string_view const ds
         {
             while (file_size > 0U)
             {
-                size_t const chunk_size = std::min({ file_size, uint64_t{ SSIZE_MAX }, uint64_t{ INT32_MAX } });
+                if (is_cancelled())
+                {
+                    errno_cpy = ECANCELED;
+                    error->set_from_errno(ECANCELED);
+                    break;
+                }
+
+                size_t const chunk_size = std::min(file_size, max_kernel_chunk);
                 auto const copied = sendfile64(out, in, nullptr, chunk_size);
                 TR_ASSERT(copied == -1 || copied >= 0); /* -1 for error; some non-negative value otherwise. */
 
                 if (copied == -1)
                 {
+                    if (errno == EINTR)
+                    {
+                        continue;
+                    }
                     errno_cpy = errno; /* remember me for later */
                     /* use sendfile with EINVAL (invalid argument) for falling to user-space copy */
                     if (errno != EINVAL) /* EINVAL is expected on some 32-bit devices (of Synology), don't log error */
@@ -345,6 +393,13 @@ bool tr_sys_path_copy(std::string_view const src_path, std::string_view const ds
                         file_size = info->size; /* restore file_size for next fallback */
                     }
                     break; /* break copy */
+                }
+
+                if (copied == 0)
+                {
+                    errno_cpy = EIO;
+                    error->set_from_errno(EIO);
+                    break;
                 }
 
                 TR_ASSERT(copied >= 0 && ((uint64_t)copied) <= file_size);
@@ -380,12 +435,24 @@ bool tr_sys_path_copy(std::string_view const src_path, std::string_view const ds
         {
             while (file_size > 0U)
             {
+                if (is_cancelled())
+                {
+                    error->set_from_errno(ECANCELED);
+                    break;
+                }
+
                 uint64_t const chunk_size = std::min(file_size, uint64_t{ Buflen });
                 uint64_t bytes_read = 0;
                 uint64_t bytes_written = 0;
 
                 if (!tr_sys_file_read(in, std::data(buf), chunk_size, &bytes_read, error))
                 {
+                    break;
+                }
+
+                if (bytes_read == 0U)
+                {
+                    error->set_from_errno(EIO);
                     break;
                 }
 
@@ -409,7 +476,18 @@ bool tr_sys_path_copy(std::string_view const src_path, std::string_view const ds
 
     if (file_size != 0)
     {
-        error->prefix_message("Unable to read/write: ");
+        if (is_cancelled())
+        {
+            tr_sys_path_remove(dst_path);
+            if (!*error)
+            {
+                error->set_from_errno(ECANCELED);
+            }
+        }
+        else
+        {
+            error->prefix_message("Unable to read/write: ");
+        }
         return false;
     }
 

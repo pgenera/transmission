@@ -277,7 +277,7 @@ public:
 
     void request_blocks(tr_block_span_t const* block_spans, size_t n_spans) override
     {
-        if (is_banned_ || !tor.is_running() || tor.is_done())
+        if (is_banned_ || !tor.is_running() || tor.is_done() || tor.is_moving())
         {
             return;
         }
@@ -325,7 +325,7 @@ public:
             return {};
         }
 
-        if (!tor.is_running() || tor.is_done())
+        if (!tor.is_running() || tor.is_done() || tor.is_moving())
         {
             return {};
         }
@@ -402,7 +402,7 @@ void tr_webseed_task::use_fetched_blocks()
                     }
 
                     webseed->active_requests.unset(loc.block);
-                    if (torrent->has_block(loc.block) || torrent->is_block_write_pending(loc.block))
+                    if (torrent->is_moving() || torrent->has_block(loc.block) || torrent->is_block_write_pending(loc.block))
                     {
                         return;
                     }

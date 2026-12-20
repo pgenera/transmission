@@ -5,6 +5,7 @@
 
 #include <algorithm> // std::find()
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cctype>
 #include <functional>
@@ -190,8 +191,23 @@ bool tr_torrent_files::move(
     std::string_view old_parent_in,
     std::string_view parent_in,
     std::string_view parent_name,
-    tr_error* error) const
+    tr_error* error,
+    std::atomic<bool> const* const cancel) const
 {
+    auto const is_cancelled = [cancel]() noexcept
+    {
+        return cancel != nullptr && cancel->load(std::memory_order_relaxed);
+    };
+
+    if (is_cancelled())
+    {
+        if (error != nullptr)
+        {
+            error->set_from_errno(ECANCELED);
+        }
+        return false;
+    }
+
     auto const old_parent = tr_pathbuf{ old_parent_in };
     auto const parent = tr_pathbuf{ parent_in };
     tr_logAddTrace(fmt::format("Moving files from '{:s}' to '{:s}'", old_parent, parent), parent_name);
@@ -212,6 +228,16 @@ bool tr_torrent_files::move(
 
     for (tr_file_index_t i = 0, n = file_count(); i < n; ++i)
     {
+        if (is_cancelled())
+        {
+            if (error != nullptr)
+            {
+                error->set_from_errno(ECANCELED);
+            }
+            err = true;
+            break;
+        }
+
         auto const found = find(i, std::data(paths), std::size(paths));
         if (!found)
         {
@@ -228,7 +254,7 @@ bool tr_torrent_files::move(
         }
 
         tr_logAddTrace(fmt::format("Moving file #{:d} to '{:s}'", i, old_path, path), parent_name);
-        if (!tr_file_move(old_path, path, true, error))
+        if (!tr_file_move(old_path, path, true, error, cancel))
         {
             err = true;
             break;

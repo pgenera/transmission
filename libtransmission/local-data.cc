@@ -410,14 +410,26 @@ public:
         std::string_view const parent,
         std::string_view const parent_name) override
     {
+        return move(id, old_parent, parent, parent_name, nullptr);
+    }
+
+    [[nodiscard]] tr_error_code_t move(
+        tr_torrent_id_t const id,
+        std::string_view const old_parent,
+        std::string_view const parent,
+        std::string_view const parent_name,
+        std::atomic<bool> const* const cancel) override
+    {
         auto const snapshot = get_snapshot(id);
         if (snapshot == nullptr)
         {
             return TR_ERROR_EINVAL;
         }
 
+        open_files_.close_torrent(id);
+
         auto error = tr_error{};
-        if (snapshot->files.move(old_parent, parent, parent_name, &error))
+        if (snapshot->files.move(old_parent, parent, parent_name, &error, cancel))
         {
             return 0;
         }
@@ -649,10 +661,14 @@ public:
     {
         backend_->set_post_callback(post_callback_);
 
-        workers_.reserve(worker_count_);
-        for (size_t i = 0; i < worker_count_; ++i)
+        if (worker_count_ > 0U)
         {
-            workers_.emplace_back([this]() { worker_loop(); });
+            workers_.reserve(worker_count_);
+            for (size_t i = 0; i < worker_count_; ++i)
+            {
+                workers_.emplace_back([this]() { worker_loop(); });
+            }
+            move_worker_ = std::thread{ [this]() { move_worker_loop(); } };
         }
     }
 
@@ -779,7 +795,16 @@ public:
 
         if (worker_count_ == 0U)
         {
-            auto const err = backend_->move(id, old_parent, parent, parent_name);
+            auto hook = MoveHook{};
+            {
+                auto const lock = std::scoped_lock{ mutex_ };
+                hook = before_move_hook_;
+            }
+            if (hook)
+            {
+                hook(id, nullptr);
+            }
+            auto const err = backend_->move(id, old_parent, parent, parent_name, nullptr);
             if (on_move)
             {
                 dispatch([cb = std::move(on_move), id, err]() mutable { std::move(cb)(id, make_error(err)); });
@@ -795,19 +820,119 @@ public:
         task.parent = std::string{ parent };
         task.parent_name = std::string{ parent_name };
         task.on_move = std::move(on_move);
-        enqueue(std::move(task));
+        task.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+
+        {
+            auto const lock = std::scoped_lock{ mutex_ };
+            TR_ASSERT(!stopping_);
+            task.seq = next_seq_++;
+            move_queue_.emplace_back(std::move(task));
+            ++torrent_move_pending_[id];
+            ++total_move_pending_;
+        }
+
+        move_cv_.notify_one();
+    }
+
+    void cancel_moves(tr_torrent_id_t const tor_id)
+    {
+        if (worker_count_ == 0U)
+        {
+            return;
+        }
+
+        auto cancelled = std::vector<Task>{};
+        auto notify_drain = false;
+        auto waiting = size_t{ 0U };
+        auto wake_count = size_t{ 0U };
+        {
+            auto const lock = std::scoped_lock{ mutex_ };
+            for (auto iter = std::begin(move_queue_); iter != std::end(move_queue_);)
+            {
+                if (iter->tor_id == tor_id)
+                {
+                    cancelled.emplace_back(std::move(*iter));
+                    iter = move_queue_.erase(iter);
+                    if (auto const pending_iter = torrent_move_pending_.find(tor_id);
+                        pending_iter != std::end(torrent_move_pending_))
+                    {
+                        if (--pending_iter->second == 0U)
+                        {
+                            torrent_move_pending_.erase(pending_iter);
+                            notify_drain = true;
+                        }
+                    }
+                    if (--total_move_pending_ == 0U)
+                    {
+                        notify_drain = true;
+                    }
+                }
+                else
+                {
+                    ++iter;
+                }
+            }
+
+            if (active_move_.has_value() && active_move_->tor_id == tor_id)
+            {
+                active_move_->cancel_flag->store(true, std::memory_order_relaxed);
+            }
+
+            if (!std::empty(cancelled))
+            {
+                waiting = waiting_workers_;
+                wake_count = count_runnable_wakeups_locked(waiting);
+            }
+        }
+
+        if (wake_count > 0U)
+        {
+            notify_workers(wake_count, waiting);
+        }
+
+        for (auto& task : cancelled)
+        {
+            if (task.on_move)
+            {
+                dispatch(
+                    [cb = std::move(task.on_move), tor_id]() mutable { std::move(cb)(tor_id, make_error(ECANCELED)); });
+            }
+        }
+
+        if (notify_drain)
+        {
+            drain_cv_.notify_all();
+        }
+
+        auto lock = std::unique_lock{ mutex_ };
+        drain_cv_.wait(lock, [this, tor_id]() { return !torrent_move_pending_.contains(tor_id); });
+    }
+
+    void set_before_move_hook(MoveHook hook)
+    {
+        auto const lock = std::scoped_lock{ mutex_ };
+        before_move_hook_ = std::move(hook);
     }
 
     void close_torrent(tr_torrent_id_t const tor_id)
     {
-        drain_torrent(tor_id);
+        drain_torrent_io(tor_id);
         backend_->close_torrent(tor_id);
-        backend_->forget_torrent(tor_id);
+
+        auto should_forget = false;
+        {
+            auto const lock = std::scoped_lock{ mutex_ };
+            should_forget = !torrent_move_pending_.contains(tor_id);
+        }
+        if (should_forget)
+        {
+            backend_->forget_torrent(tor_id);
+        }
     }
 
     void close_file(tr_torrent_id_t const tor_id, tr_file_index_t const file_num)
     {
-        drain_torrent(tor_id);
+        drain_torrent_io(tor_id);
         backend_->close_file(tor_id, file_num);
     }
 
@@ -819,7 +944,7 @@ public:
 
     void remove(tr_torrent_id_t const id, tr_torrent_remove_func remove_func)
     {
-        drain_torrent(id);
+        drain_torrent_all(id);
         static_cast<void>(backend_->remove(id, std::move(remove_func)));
     }
 
@@ -829,7 +954,7 @@ public:
         std::string_view const newname,
         tr_torrent_rename_done_func callback)
     {
-        drain_torrent(id);
+        drain_torrent_all(id);
         backend_->rename(id, oldpath, newname, std::move(callback));
     }
 
@@ -845,6 +970,7 @@ public:
             }
             stopping_ = true;
             worker_cv_.notify_all();
+            move_cv_.notify_all();
         }
 
         for (auto& worker : workers_)
@@ -855,6 +981,11 @@ public:
             }
         }
         workers_.clear();
+
+        if (move_worker_.joinable())
+        {
+            move_worker_.join();
+        }
     }
 
     [[nodiscard]] size_t worker_count() const noexcept
@@ -897,6 +1028,7 @@ private:
         OnTest on_test;
         OnWrite on_write;
         OnMove on_move;
+        std::shared_ptr<std::atomic<bool>> cancel_flag;
     };
 
     struct ActiveTask
@@ -905,6 +1037,13 @@ private:
         tr_torrent_id_t tor_id = 0;
         TaskKind kind = TaskKind::Read;
         tr_byte_span_t span{};
+    };
+
+    struct ActiveMove
+    {
+        uint64_t seq = 0U;
+        tr_torrent_id_t tor_id = 0;
+        std::shared_ptr<std::atomic<bool>> cancel_flag;
     };
 
     [[nodiscard]] static bool tasks_conflict(
@@ -926,9 +1065,32 @@ private:
         return earlier_kind == TaskKind::Write || later_kind == TaskKind::Write;
     }
 
+    [[nodiscard]] bool torrent_has_blocking_move_locked(tr_torrent_id_t const tor_id, uint64_t const seq) const noexcept
+    {
+        if (active_move_.has_value() && active_move_->tor_id == tor_id)
+        {
+            return true;
+        }
+
+        for (auto const& mv : move_queue_)
+        {
+            if (mv.tor_id == tor_id && mv.seq < seq)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     [[nodiscard]] bool can_run_locked(size_t const candidate_idx) const noexcept
     {
         auto const& candidate = queue_[candidate_idx];
+
+        if (torrent_has_blocking_move_locked(candidate.tor_id, candidate.seq))
+        {
+            return false;
+        }
 
         for (auto const& act : active_)
         {
@@ -949,6 +1111,78 @@ private:
         }
 
         return true;
+    }
+
+    [[nodiscard]] bool can_run_move_locked(size_t const candidate_idx) const noexcept
+    {
+        auto const& mv = move_queue_[candidate_idx];
+
+        for (size_t i = 0; i < candidate_idx; ++i)
+        {
+            if (move_queue_[i].tor_id == mv.tor_id)
+            {
+                return false;
+            }
+        }
+
+        for (auto const& act : active_)
+        {
+            if (act.tor_id == mv.tor_id && act.seq < mv.seq)
+            {
+                return false;
+            }
+        }
+
+        for (auto const& queued : queue_)
+        {
+            if (queued.tor_id == mv.tor_id && queued.seq < mv.seq)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    [[nodiscard]] size_t count_runnable_wakeups_locked(size_t const waiting) const noexcept
+    {
+        if (waiting == 0U || std::empty(queue_))
+        {
+            return 0U;
+        }
+
+        auto scanned = size_t{ 0U };
+        auto wake_count = size_t{ 0U };
+        for (size_t i = 0; i < std::size(queue_) && scanned < MaxScanDepth && wake_count < waiting; ++i)
+        {
+            if (torrent_has_blocking_move_locked(queue_[i].tor_id, queue_[i].seq))
+            {
+                continue;
+            }
+
+            ++scanned;
+            if (can_run_locked(i))
+            {
+                ++wake_count;
+            }
+        }
+
+        return wake_count;
+    }
+
+    void notify_workers(size_t const wake_count, size_t const waiting)
+    {
+        if (wake_count >= waiting && waiting > 1U)
+        {
+            worker_cv_.notify_all();
+        }
+        else
+        {
+            for (size_t i = 0; i < wake_count; ++i)
+            {
+                worker_cv_.notify_one();
+            }
+        }
     }
 
     void dispatch(std::function<void()> fn) const
@@ -991,12 +1225,13 @@ private:
             auto const lock = std::scoped_lock{ mutex_ };
             TR_ASSERT(!stopping_);
             task.seq = next_seq_++;
+            auto const blocked_by_move = torrent_has_blocking_move_locked(tor_id, task.seq);
             queue_.emplace_back(std::move(task));
-            ++torrent_pending_[tor_id];
-            ++total_pending_;
+            ++torrent_io_pending_[tor_id];
+            ++total_io_pending_;
             add_write_bytes(write_bytes);
             auto const awake_idle = post_callback_ ? (worker_count_ - waiting_workers_ - std::size(active_)) : size_t{ 0U };
-            should_notify = waiting_workers_ > 0U && std::size(queue_) > awake_idle;
+            should_notify = !blocked_by_move && waiting_workers_ > 0U && std::size(queue_) > awake_idle;
         }
 
         if (should_notify)
@@ -1007,14 +1242,36 @@ private:
 
     std::optional<Task> pop_next_runnable_locked()
     {
-        auto const limit = std::min(std::size(queue_), MaxScanDepth);
-        for (size_t i = 0; i < limit; ++i)
+        auto scanned = size_t{ 0U };
+        for (size_t i = 0; i < std::size(queue_) && scanned < MaxScanDepth; ++i)
         {
+            if (torrent_has_blocking_move_locked(queue_[i].tor_id, queue_[i].seq))
+            {
+                continue;
+            }
+
+            ++scanned;
             if (can_run_locked(i))
             {
                 auto task = std::move(queue_[i]);
                 queue_.erase(std::begin(queue_) + static_cast<std::ptrdiff_t>(i));
                 active_.push_back({ .seq = task.seq, .tor_id = task.tor_id, .kind = task.kind, .span = task.span });
+                return task;
+            }
+        }
+
+        return std::nullopt;
+    }
+
+    std::optional<Task> pop_next_runnable_move_locked()
+    {
+        for (size_t i = 0; i < std::size(move_queue_); ++i)
+        {
+            if (can_run_move_locked(i))
+            {
+                auto task = std::move(move_queue_[i]);
+                move_queue_.erase(std::begin(move_queue_) + static_cast<std::ptrdiff_t>(i));
+                active_move_ = ActiveMove{ .seq = task.seq, .tor_id = task.tor_id, .cancel_flag = task.cancel_flag };
                 return task;
             }
         }
@@ -1081,47 +1338,26 @@ private:
             }
 
         case TaskKind::Move:
-            {
-                auto const err = backend_->move(tor_id, task.old_parent, task.parent, task.parent_name);
-                if (task.on_move)
-                {
-                    completion = [cb = std::move(task.on_move), tor_id, err]() mutable
-                    { std::move(cb)(tor_id, make_error(err)); };
-                }
-                break;
-            }
+            TR_ASSERT(false);
+            break;
         }
 
-        // Remove from active_ before dispatching so non-conflicting queued tasks can proceed immediately.
+        // Remove from active_ before dispatching so non-conflicting queued tasks and waiting moves can proceed immediately.
         auto waiting = size_t{ 0U };
         auto wake_count = size_t{ 0U };
+        auto wake_move = false;
         {
             auto const lock = std::scoped_lock{ mutex_ };
             std::erase_if(active_, [seq](ActiveTask const& act) { return act.seq == seq; });
             waiting = waiting_workers_;
-            if (waiting > 0U && !std::empty(queue_))
-            {
-                auto const limit = std::min(std::size(queue_), MaxScanDepth);
-                for (size_t i = 0; i < limit && wake_count < waiting; ++i)
-                {
-                    if (can_run_locked(i))
-                    {
-                        ++wake_count;
-                    }
-                }
-            }
+            wake_count = count_runnable_wakeups_locked(waiting);
+            wake_move = !std::empty(move_queue_);
         }
 
-        if (wake_count >= waiting && waiting > 1U)
+        notify_workers(wake_count, waiting);
+        if (wake_move)
         {
-            worker_cv_.notify_all();
-        }
-        else
-        {
-            for (size_t i = 0; i < wake_count; ++i)
-            {
-                worker_cv_.notify_one();
-            }
+            move_cv_.notify_one();
         }
 
         if (completion)
@@ -1132,19 +1368,70 @@ private:
         bool notify_drain = false;
         {
             auto const lock = std::scoped_lock{ mutex_ };
-            if (auto const iter = torrent_pending_.find(tor_id); iter != std::end(torrent_pending_))
+            if (auto const iter = torrent_io_pending_.find(tor_id); iter != std::end(torrent_io_pending_))
             {
                 if (--iter->second == 0U)
                 {
-                    torrent_pending_.erase(iter);
+                    torrent_io_pending_.erase(iter);
                     notify_drain = true;
                 }
             }
-            if (--total_pending_ == 0U)
+            if (--total_io_pending_ == 0U)
             {
                 notify_drain = true;
             }
         }
+
+        if (notify_drain)
+        {
+            drain_cv_.notify_all();
+        }
+    }
+
+    void execute_move(Task task)
+    {
+        auto const tor_id = task.tor_id;
+        auto hook = MoveHook{};
+        {
+            auto const lock = std::scoped_lock{ mutex_ };
+            hook = before_move_hook_;
+        }
+
+        if (hook)
+        {
+            hook(tor_id, task.cancel_flag.get());
+        }
+
+        auto const err = backend_->move(tor_id, task.old_parent, task.parent, task.parent_name, task.cancel_flag.get());
+
+        if (task.on_move)
+        {
+            dispatch([cb = std::move(task.on_move), tor_id, err]() mutable { std::move(cb)(tor_id, make_error(err)); });
+        }
+
+        auto waiting = size_t{ 0U };
+        auto wake_count = size_t{ 0U };
+        auto notify_drain = false;
+        {
+            auto const lock = std::scoped_lock{ mutex_ };
+            active_move_.reset();
+            waiting = waiting_workers_;
+            wake_count = count_runnable_wakeups_locked(waiting);
+            if (auto const iter = torrent_move_pending_.find(tor_id); iter != std::end(torrent_move_pending_))
+            {
+                if (--iter->second == 0U)
+                {
+                    torrent_move_pending_.erase(iter);
+                    notify_drain = true;
+                }
+            }
+            if (--total_move_pending_ == 0U)
+            {
+                notify_drain = true;
+            }
+        }
+
+        notify_workers(wake_count, waiting);
 
         if (notify_drain)
         {
@@ -1188,7 +1475,34 @@ private:
         }
     }
 
-    void drain_torrent(tr_torrent_id_t const tor_id)
+    void move_worker_loop()
+    {
+        for (;;)
+        {
+            auto next = std::optional<Task>{};
+            {
+                auto lock = std::unique_lock{ mutex_ };
+                for (;;)
+                {
+                    if ((next = pop_next_runnable_move_locked()))
+                    {
+                        break;
+                    }
+
+                    if (stopping_ && std::empty(move_queue_))
+                    {
+                        return;
+                    }
+
+                    move_cv_.wait(lock);
+                }
+            }
+
+            execute_move(std::move(*next));
+        }
+    }
+
+    void drain_torrent_io(tr_torrent_id_t const tor_id)
     {
         if (worker_count_ == 0U)
         {
@@ -1196,7 +1510,20 @@ private:
         }
 
         auto lock = std::unique_lock{ mutex_ };
-        drain_cv_.wait(lock, [this, tor_id]() { return !torrent_pending_.contains(tor_id); });
+        drain_cv_.wait(lock, [this, tor_id]() { return !torrent_io_pending_.contains(tor_id); });
+    }
+
+    void drain_torrent_all(tr_torrent_id_t const tor_id)
+    {
+        if (worker_count_ == 0U)
+        {
+            return;
+        }
+
+        auto lock = std::unique_lock{ mutex_ };
+        drain_cv_.wait(
+            lock,
+            [this, tor_id]() { return !torrent_io_pending_.contains(tor_id) && !torrent_move_pending_.contains(tor_id); });
     }
 
     void drain_all()
@@ -1207,7 +1534,7 @@ private:
         }
 
         auto lock = std::unique_lock{ mutex_ };
-        drain_cv_.wait(lock, [this]() { return total_pending_ == 0U; });
+        drain_cv_.wait(lock, [this]() { return total_io_pending_ == 0U && total_move_pending_ == 0U; });
     }
 
     static constexpr size_t MaxScanDepth = 64U;
@@ -1218,18 +1545,25 @@ private:
 
     std::mutex mutex_;
     std::condition_variable worker_cv_;
+    std::condition_variable move_cv_;
     std::condition_variable drain_cv_;
     std::deque<Task> queue_;
+    std::deque<Task> move_queue_;
     std::vector<ActiveTask> active_;
-    std::unordered_map<tr_torrent_id_t, size_t> torrent_pending_;
-    size_t total_pending_ = 0U;
+    std::optional<ActiveMove> active_move_;
+    std::unordered_map<tr_torrent_id_t, size_t> torrent_io_pending_;
+    std::unordered_map<tr_torrent_id_t, size_t> torrent_move_pending_;
+    size_t total_io_pending_ = 0U;
+    size_t total_move_pending_ = 0U;
     size_t waiting_workers_ = 0U;
     uint64_t next_seq_ = 1U;
     bool stopping_ = false;
+    MoveHook before_move_hook_;
     std::atomic<uint64_t> local_enqueued_write_bytes_{ 0U };
     std::atomic<uint64_t> empty_worker_wakeups_{ 0U };
 
     std::vector<std::thread> workers_;
+    std::thread move_worker_;
 };
 
 namespace
@@ -1323,6 +1657,16 @@ void LocalData::move(
     OnMove on_move)
 {
     impl_->move(id, old_parent, parent, parent_name, std::move(on_move));
+}
+
+void LocalData::cancel_moves(tr_torrent_id_t const tor_id)
+{
+    impl_->cancel_moves(tor_id);
+}
+
+void LocalData::set_before_move_hook(MoveHook hook)
+{
+    impl_->set_before_move_hook(std::move(hook));
 }
 
 void LocalData::remove(tr_torrent_id_t const id, tr_torrent_remove_func remove_func)

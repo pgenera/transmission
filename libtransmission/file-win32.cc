@@ -4,6 +4,7 @@
 // License text can be found in the licenses/ folder.
 
 #include <algorithm>
+#include <atomic>
 #include <cctype> // for isalpha()
 #include <cstring>
 #include <ctime>
@@ -483,8 +484,18 @@ bool tr_sys_path_rename(std::string_view const src_path, std::string_view const 
     return ret;
 }
 
-bool tr_sys_path_copy(std::string_view const src_path, std::string_view const dst_path, tr_error* error)
+bool tr_sys_path_copy(
+    std::string_view const src_path,
+    std::string_view const dst_path,
+    tr_error* error,
+    std::atomic<bool> const* const cancel)
 {
+    if (cancel != nullptr && cancel->load(std::memory_order_relaxed))
+    {
+        set_system_error(error, ERROR_REQUEST_ABORTED);
+        return false;
+    }
+
     auto const wide_src_path = path_to_native_path(src_path);
     auto const wide_dst_path = path_to_native_path(dst_path);
     if (std::empty(wide_src_path) || std::empty(wide_dst_path))
@@ -493,9 +504,25 @@ bool tr_sys_path_copy(std::string_view const src_path, std::string_view const ds
         return false;
     }
 
-    auto cancel = BOOL{ FALSE };
+    auto const progress = [](LARGE_INTEGER,
+                             LARGE_INTEGER,
+                             LARGE_INTEGER,
+                             LARGE_INTEGER,
+                             DWORD,
+                             DWORD,
+                             HANDLE,
+                             HANDLE,
+                             LPVOID data) -> DWORD
+    {
+        auto const* const cancel_flag = static_cast<std::atomic<bool> const*>(data);
+        return cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed) ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
+    };
+
+    auto cancel_bool = BOOL{ FALSE };
     DWORD const flags = COPY_FILE_ALLOW_DECRYPTED_DESTINATION | COPY_FILE_FAIL_IF_EXISTS;
-    if (!to_bool(CopyFileExW(wide_src_path.c_str(), wide_dst_path.c_str(), nullptr, nullptr, &cancel, flags)))
+    LPPROGRESS_ROUTINE const routine = cancel != nullptr ? static_cast<LPPROGRESS_ROUTINE>(progress) : nullptr;
+    auto* const routine_data = const_cast<void*>(static_cast<void const*>(cancel));
+    if (!to_bool(CopyFileExW(wide_src_path.c_str(), wide_dst_path.c_str(), routine, routine_data, &cancel_bool, flags)))
     {
         set_system_error(error, GetLastError());
         return false;

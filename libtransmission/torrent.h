@@ -12,6 +12,7 @@
 #include <cstddef> // size_t
 #include <cstdint> // uint64_t, uint16_t
 #include <ctime>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -555,6 +556,16 @@ struct tr_torrent
     [[nodiscard]] constexpr bool is_deleting() const noexcept
     {
         return is_deleting_;
+    }
+
+    [[nodiscard]] constexpr bool is_moving() const noexcept
+    {
+        return is_moving_;
+    }
+
+    [[nodiscard]] std::string const& move_target_dir() const noexcept
+    {
+        return move_target_dir_;
     }
 
     void mark_piece_checked_result(tr_piece_index_t piece, bool checked);
@@ -1300,7 +1311,7 @@ private:
 
     [[nodiscard]] constexpr bool is_piece_transfer_allowed(tr_direction direction) const noexcept
     {
-        if (!is_running())
+        if (!is_running() || is_moving())
         {
             return false;
         }
@@ -1412,7 +1423,27 @@ private:
 
     void update_file_path(tr_file_index_t file, std::optional<bool> has_file) const;
 
-    void set_location_in_session_thread(std::string_view path, bool move_from_old_path, int volatile* setme_state);
+    struct PendingCompletion
+    {
+        tr_completeness completeness = TR_LEECH;
+        bool was_running = false;
+    };
+
+    struct PendingLocation
+    {
+        std::string path;
+        bool move_from_old_path = false;
+        int volatile* setme_state = nullptr;
+    };
+
+    void set_location_in_session_thread(
+        std::string_view path,
+        bool move_from_old_path,
+        int volatile* setme_state,
+        std::optional<PendingCompletion> completion = std::nullopt);
+    void on_move_done(std::string_view old_dir, std::string_view target_dir, tr_error const& error);
+    void finish_deferred_completion(PendingCompletion const& completion, bool move_ok);
+    void cancel_moves_in_session_thread();
 
     void rename_path_in_session_thread(
         std::string_view oldpath,
@@ -1519,9 +1550,17 @@ private:
 
     bool is_deleting_ = false;
     bool is_dirty_ = false;
+    bool is_moving_ = false;
     bool is_queued_ = false;
     bool is_running_ = false;
     bool is_stopping_ = false;
+    bool verify_after_move_ = false;
+
+    uint64_t move_generation_ = 0U;
+    std::string move_target_dir_;
+    int volatile* move_state_ = nullptr;
+    std::optional<PendingCompletion> pending_completion_;
+    std::deque<PendingLocation> pending_locations_;
 
     bool finished_seeding_by_idle_ = false;
 

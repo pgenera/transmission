@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -271,6 +273,8 @@ public:
     std::function<void(tr_torrent_id_t, tr_byte_span_t)> on_write;
     std::function<void(tr_torrent_id_t, tr_byte_span_t)> on_read;
     std::function<void(tr_torrent_id_t, tr_piece_index_t)> on_test_piece;
+    std::function<tr_error_code_t(tr_torrent_id_t, std::string_view, std::string_view, std::string_view, std::atomic<bool> const*)>
+        on_move;
     std::function<void(tr_torrent_id_t)> on_close_torrent;
 
     [[nodiscard]] tr_byte_span_t piece_byte_span([[maybe_unused]] tr_torrent_id_t tor_id, tr_piece_index_t piece)
@@ -349,11 +353,26 @@ public:
     }
 
     [[nodiscard]] tr_error_code_t move(
-        [[maybe_unused]] tr_torrent_id_t id,
-        [[maybe_unused]] std::string_view old_parent,
-        [[maybe_unused]] std::string_view parent,
-        [[maybe_unused]] std::string_view parent_name) override
+        tr_torrent_id_t id,
+        std::string_view old_parent,
+        std::string_view parent,
+        std::string_view parent_name) override
     {
+        return move(id, old_parent, parent, parent_name, nullptr);
+    }
+
+    [[nodiscard]] tr_error_code_t move(
+        tr_torrent_id_t id,
+        std::string_view old_parent,
+        std::string_view parent,
+        std::string_view parent_name,
+        std::atomic<bool> const* cancel) override
+    {
+        if (on_move)
+        {
+            return on_move(id, old_parent, parent, parent_name, cancel);
+        }
+
         return 0;
     }
 
@@ -861,4 +880,330 @@ TEST(LocalData, SupportsConcurrentFileIoMatchesPlatform)
 #elif defined(_WIN32)
     EXPECT_FALSE(tr::LocalData::supports_concurrent_file_io());
 #endif
+}
+
+TEST(LocalData, SlowMoveDoesNotBlockOtherTorrentsIO)
+{
+    auto backend = std::make_unique<AsyncStubBackend>();
+    auto move_entered = std::promise<void>{};
+    auto move_entered_future = move_entered.get_future();
+    auto release_move = std::promise<void>{};
+    auto release_move_future = release_move.get_future().share();
+    auto move_entered_once = std::atomic<bool>{ false };
+    auto in_flight_moves = std::atomic<int>{ 0 };
+    auto max_concurrent_moves = std::atomic<int>{ 0 };
+    auto move1_done = std::atomic<bool>{ false };
+    auto move3_done = std::atomic<bool>{ false };
+    auto tor1_reads_done = std::atomic<int>{ 0 };
+    auto tor1_read_before_move_done = std::atomic<bool>{ false };
+
+    backend->on_move = [&](tr_torrent_id_t id,
+                           std::string_view /*old_parent*/,
+                           std::string_view /*parent*/,
+                           std::string_view /*parent_name*/,
+                           std::atomic<bool> const* /*cancel*/) -> tr_error_code_t
+    {
+        auto const current = in_flight_moves.fetch_add(1) + 1;
+        auto prev_max = max_concurrent_moves.load();
+        while (current > prev_max && !max_concurrent_moves.compare_exchange_weak(prev_max, current))
+        {
+        }
+
+        if (id == 1 && !move_entered_once.exchange(true))
+        {
+            move_entered.set_value();
+            release_move_future.wait_for(std::chrono::seconds{ 5 });
+        }
+
+        in_flight_moves.fetch_sub(1);
+        return 0;
+    };
+
+    backend->on_read = [&](tr_torrent_id_t id, tr_byte_span_t /*span*/)
+    {
+        if (id == 1 && !move1_done.load())
+        {
+            tor1_read_before_move_done.store(true);
+        }
+    };
+
+    auto local_data = tr::LocalData{ std::move(backend), 2U };
+
+    local_data.move(
+        1,
+        "/old1",
+        "/new1",
+        "t1",
+        [&](tr_torrent_id_t tor_id, tr_error const& error)
+        {
+            EXPECT_EQ(1, tor_id);
+            EXPECT_FALSE(error);
+            move1_done.store(true);
+        });
+    ASSERT_EQ(std::future_status::ready, move_entered_future.wait_for(std::chrono::seconds{ 5 }));
+
+    local_data.move(
+        3,
+        "/old3",
+        "/new3",
+        "t3",
+        [&](tr_torrent_id_t tor_id, tr_error const& error)
+        {
+            EXPECT_EQ(3, tor_id);
+            EXPECT_FALSE(error);
+            move3_done.store(true);
+        });
+
+    for (int i = 0; i < 100; ++i)
+    {
+        local_data.read(
+            1,
+            { .begin = 0U, .end = 16U },
+            [&](tr_torrent_id_t, tr_byte_span_t, tr_error const& error, auto)
+            {
+                EXPECT_FALSE(error);
+                tor1_reads_done.fetch_add(1);
+            });
+    }
+
+    auto tor2_write_done = std::promise<void>{};
+    auto tor2_write_future = tor2_write_done.get_future();
+    auto tor2_read_done = std::promise<void>{};
+    auto tor2_read_future = tor2_read_done.get_future();
+
+    auto data2 = std::make_unique<tr::LocalData::BlockData>(16U, uint8_t{ 0x5AU });
+    local_data.write(
+        2,
+        { .begin = 0U, .end = 16U },
+        std::move(data2),
+        [&](tr_torrent_id_t, tr_byte_span_t, tr_error const& error)
+        {
+            EXPECT_FALSE(error);
+            tor2_write_done.set_value();
+        });
+    local_data.read(
+        2,
+        { .begin = 0U, .end = 16U },
+        [&](tr_torrent_id_t, tr_byte_span_t, tr_error const& error, auto data)
+        {
+            EXPECT_FALSE(error);
+            ASSERT_NE(data, nullptr);
+            ASSERT_EQ(16U, std::size(*data));
+            EXPECT_EQ(uint8_t{ 0x5AU }, (*data)[0]);
+            tor2_read_done.set_value();
+        });
+
+    EXPECT_EQ(std::future_status::ready, tor2_write_future.wait_for(std::chrono::milliseconds{ 500 }));
+    EXPECT_EQ(std::future_status::ready, tor2_read_future.wait_for(std::chrono::milliseconds{ 500 }));
+    EXPECT_EQ(0, tor1_reads_done.load());
+    EXPECT_EQ(1, max_concurrent_moves.load());
+
+    release_move.set_value();
+    local_data.shutdown();
+
+    EXPECT_TRUE(move1_done.load());
+    EXPECT_TRUE(move3_done.load());
+    EXPECT_EQ(1, max_concurrent_moves.load());
+    EXPECT_EQ(100, tor1_reads_done.load());
+    EXPECT_FALSE(tor1_read_before_move_done.load());
+}
+
+TEST(LocalData, MoveWaitsForPriorWritesOnSameTorrent)
+{
+    auto backend = std::make_unique<AsyncStubBackend>();
+    auto write_entered = std::promise<void>{};
+    auto write_entered_future = write_entered.get_future();
+    auto release_write = std::promise<void>{};
+    auto release_write_future = release_write.get_future().share();
+    auto write_backend_returned = std::atomic<bool>{ false };
+    auto write_completed = std::atomic<bool>{ false };
+    auto move_entered = std::atomic<bool>{ false };
+    auto move_saw_write_backend_returned = std::atomic<bool>{ false };
+    auto move_done = std::atomic<bool>{ false };
+
+    backend->on_write = [&](tr_torrent_id_t /*tor_id*/, tr_byte_span_t /*span*/)
+    {
+        write_entered.set_value();
+        release_write_future.wait_for(std::chrono::seconds{ 5 });
+        write_backend_returned.store(true);
+    };
+
+    backend->on_move = [&](tr_torrent_id_t /*id*/,
+                           std::string_view /*old_parent*/,
+                           std::string_view /*parent*/,
+                           std::string_view /*parent_name*/,
+                           std::atomic<bool> const* /*cancel*/) -> tr_error_code_t
+    {
+        move_entered.store(true);
+        move_saw_write_backend_returned.store(write_backend_returned.load());
+        return 0;
+    };
+
+    auto local_data = tr::LocalData{ std::move(backend), 2U };
+    auto data = std::make_unique<tr::LocalData::BlockData>(16U, uint8_t{ 0x11U });
+    local_data.write(
+        1,
+        { .begin = 0U, .end = 16U },
+        std::move(data),
+        [&](tr_torrent_id_t, tr_byte_span_t, tr_error const& error)
+        {
+            EXPECT_FALSE(error);
+            write_completed.store(true);
+        });
+
+    ASSERT_EQ(std::future_status::ready, write_entered_future.wait_for(std::chrono::seconds{ 5 }));
+
+    local_data.move(
+        1,
+        "/old",
+        "/new",
+        "t1",
+        [&](tr_torrent_id_t, tr_error const& error)
+        {
+            EXPECT_FALSE(error);
+            move_done.store(true);
+        });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds{ 30 });
+    EXPECT_FALSE(move_entered.load());
+
+    release_write.set_value();
+    local_data.shutdown();
+
+    EXPECT_TRUE(move_entered.load());
+    EXPECT_TRUE(write_completed.load());
+    EXPECT_TRUE(move_saw_write_backend_returned.load());
+    EXPECT_TRUE(move_done.load());
+}
+
+TEST(LocalData, CancelMovesAbortsActiveAndQueuedMoves)
+{
+    auto backend = std::make_unique<AsyncStubBackend>();
+    auto move1_entered = std::promise<void>{};
+    auto move1_entered_future = move1_entered.get_future();
+    auto move1_calls = std::atomic<int>{ 0 };
+    auto move2_called = std::atomic<bool>{ false };
+    auto cb1_err = std::atomic<tr_error_code_t>{ -1 };
+    auto cb2_err = std::atomic<tr_error_code_t>{ -1 };
+    auto cb3_err = std::atomic<tr_error_code_t>{ -1 };
+
+    backend->on_move = [&](tr_torrent_id_t id,
+                           std::string_view /*old_parent*/,
+                           std::string_view /*parent*/,
+                           std::string_view /*parent_name*/,
+                           std::atomic<bool> const* cancel) -> tr_error_code_t
+    {
+        if (id == 1)
+        {
+            auto const call_num = move1_calls.fetch_add(1);
+            if (call_num == 0)
+            {
+                move1_entered.set_value();
+                auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{ 2 };
+                while (std::chrono::steady_clock::now() < deadline)
+                {
+                    if (cancel != nullptr && cancel->load(std::memory_order_relaxed))
+                    {
+                        return ECANCELED;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds{ 5 });
+                }
+                return ETIMEDOUT;
+            }
+            move2_called.store(true);
+            return 0;
+        }
+        return 0;
+    };
+
+    auto local_data = tr::LocalData{ std::move(backend), 2U };
+    local_data.move(
+        1,
+        "/old1a",
+        "/new1a",
+        "t1",
+        [&](tr_torrent_id_t, tr_error const& error) { cb1_err.store(error.code()); });
+    ASSERT_EQ(std::future_status::ready, move1_entered_future.wait_for(std::chrono::seconds{ 5 }));
+
+    local_data.move(
+        1,
+        "/old1b",
+        "/new1b",
+        "t1",
+        [&](tr_torrent_id_t, tr_error const& error) { cb2_err.store(error.code()); });
+    local_data.move(
+        2,
+        "/old2",
+        "/new2",
+        "t2",
+        [&](tr_torrent_id_t, tr_error const& error) { cb3_err.store(error.code()); });
+
+    auto const cancel_start = std::chrono::steady_clock::now();
+    local_data.cancel_moves(1);
+    auto const cancel_elapsed = std::chrono::steady_clock::now() - cancel_start;
+
+    local_data.shutdown();
+
+    EXPECT_LT(cancel_elapsed, std::chrono::milliseconds{ 500 });
+    EXPECT_EQ(ECANCELED, cb1_err.load());
+    EXPECT_EQ(ECANCELED, cb2_err.load());
+    EXPECT_FALSE(move2_called.load());
+    EXPECT_EQ(0, cb3_err.load());
+}
+
+TEST(LocalData, CloseTorrentDoesNotBlockOnActiveMove)
+{
+    auto backend = std::make_unique<AsyncStubBackend>();
+    auto move_entered = std::promise<void>{};
+    auto move_entered_future = move_entered.get_future();
+    auto release_move = std::promise<void>{};
+    auto release_move_future = release_move.get_future().share();
+    auto close_called = std::atomic<bool>{ false };
+    auto move_done = std::atomic<bool>{ false };
+
+    backend->on_move = [&](tr_torrent_id_t id,
+                           std::string_view /*old_parent*/,
+                           std::string_view /*parent*/,
+                           std::string_view /*parent_name*/,
+                           std::atomic<bool> const* /*cancel*/) -> tr_error_code_t
+    {
+        if (id == 1)
+        {
+            move_entered.set_value();
+            release_move_future.wait_for(std::chrono::seconds{ 2 });
+        }
+        return 0;
+    };
+    backend->on_close_torrent = [&](tr_torrent_id_t id)
+    {
+        if (id == 1)
+        {
+            close_called.store(true);
+        }
+    };
+
+    auto local_data = tr::LocalData{ std::move(backend), 2U };
+    local_data.move(
+        1,
+        "/old",
+        "/new",
+        "t1",
+        [&](tr_torrent_id_t, tr_error const& error)
+        {
+            EXPECT_FALSE(error);
+            move_done.store(true);
+        });
+    ASSERT_EQ(std::future_status::ready, move_entered_future.wait_for(std::chrono::seconds{ 5 }));
+
+    auto const close_start = std::chrono::steady_clock::now();
+    local_data.close_torrent(1);
+    auto const close_elapsed = std::chrono::steady_clock::now() - close_start;
+
+    EXPECT_LT(close_elapsed, std::chrono::milliseconds{ 500 });
+    EXPECT_TRUE(close_called.load());
+
+    release_move.set_value();
+    local_data.shutdown();
+
+    EXPECT_TRUE(move_done.load());
 }

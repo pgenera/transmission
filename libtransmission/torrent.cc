@@ -463,7 +463,7 @@ void callScriptIfEnabled(tr_torrent const* tor, TrScript type)
 
 void tr_torrent::stop_if_seed_limit_reached()
 {
-    if (!is_running() || is_stopping_ || !is_done())
+    if (!is_running() || is_stopping_ || !is_done() || is_moving())
     {
         return;
     }
@@ -731,6 +731,9 @@ void tr_torrentRemoveInSessionThread(
 {
     auto const lock = tor->unique_lock();
 
+    auto const move_target_dir = tor->move_target_dir();
+    tor->cancel_moves_in_session_thread();
+
     if (delete_flag && tor->has_metainfo())
     {
         // ensure the files are all closed and idle before moving
@@ -744,6 +747,15 @@ void tr_torrentRemoveInSessionThread(
 
         auto error = tr_error{};
         tor->files().remove(tor->current_dir(), tor->name(), remove_func, &error);
+        if (!std::empty(move_target_dir) && !tr_sys_path_is_same(tor->current_dir(), move_target_dir))
+        {
+            auto target_error = tr_error{};
+            tor->files().remove(move_target_dir, tor->name(), remove_func, &target_error);
+            if (!error && target_error)
+            {
+                error = std::move(target_error);
+            }
+        }
         if (error)
         {
             tr_logAddWarnTor(
@@ -795,6 +807,7 @@ void tr_torrentFreeInSessionThread(tr_torrent* tor)
         tr_logAddInfoTor(tor, _("Removing torrent"));
     }
 
+    tor->cancel_moves_in_session_thread();
     tor->set_dirty(!tor->is_deleting_);
     tor->stop_now();
 
@@ -1041,6 +1054,12 @@ void tr_torrent::init(tr_ctor const& ctor)
     {
         date_done_ = now_sec;
     }
+
+    if ((loaded & tr_resume::Progress) != 0 && is_done() && !std::empty(incomplete_dir()) &&
+        current_dir() == incomplete_dir() && !tr_sys_path_is_same(current_dir(), download_dir()))
+    {
+        set_location(download_dir(), true, nullptr);
+    }
 }
 
 void tr_torrent::set_metainfo(tr_torrent_metainfo tm)
@@ -1090,53 +1109,204 @@ tr_torrent* tr_torrentNew(tr_ctor* ctor, tr_torrent** setme_duplicate_of)
 
 // --- Location
 
-void tr_torrent::set_location_in_session_thread(std::string_view const path, bool move_from_old_path, int volatile* setme_state)
+void tr_torrent::set_location_in_session_thread(
+    std::string_view const path,
+    bool const move_from_old_path,
+    int volatile* const setme_state,
+    std::optional<PendingCompletion> const completion)
 {
     TR_ASSERT(session->am_in_session_thread());
+    auto const lock = unique_lock();
 
-    auto ok = true;
-    if (move_from_old_path)
+    if (is_deleting_)
     {
+        if (setme_state != nullptr)
+        {
+            *setme_state = TR_LOC_ERROR;
+        }
+        return;
+    }
+
+    if (is_moving_)
+    {
+        if (completion.has_value())
+        {
+            pending_completion_ = completion;
+            return;
+        }
+
         if (setme_state != nullptr)
         {
             *setme_state = TR_LOC_MOVING;
         }
-
-        // ensure the files are all closed and idle before moving
-        session->close_torrent_files(id());
-        session->verify_remove(this);
-
-        auto error = tr_error{};
-        ok = files().move(current_dir(), path, name(), &error);
-        if (error)
-        {
-            this->error().set_local_error(
-                fmt::format(
-                    fmt::runtime(_("Couldn't move '{old_path}' to '{path}': {error} ({error_code})")),
-                    fmt::arg("old_path", current_dir()),
-                    fmt::arg("path", path),
-                    fmt::arg("error", error.message()),
-                    fmt::arg("error_code", error.code())));
-            tr_torrentStop(this);
-        }
+        pending_locations_.push_back({ .path = std::string{ path }, .move_from_old_path = move_from_old_path, .setme_state = setme_state });
+        return;
     }
 
-    // tell the torrent where the files are
-    if (ok)
+    if (!move_from_old_path)
     {
         set_download_dir(path);
-
-        if (move_from_old_path)
+        if (setme_state != nullptr)
         {
-            incomplete_dir_.clear();
-            current_dir_ = download_dir();
-            bump_io_state_version();
+            *setme_state = TR_LOC_DONE;
         }
+        if (completion.has_value())
+        {
+            finish_deferred_completion(*completion, true);
+        }
+        return;
+    }
+
+    if (setme_state != nullptr)
+    {
+        *setme_state = TR_LOC_MOVING;
+    }
+
+    // Ensure the files are all closed and idle before moving.
+    session->verify_remove(this);
+    cancel_pending_io();
+
+    auto const old_dir = std::string{ current_dir().sv() };
+    auto const target_dir = std::string{ path };
+
+    if (tr_sys_path_is_same(old_dir, target_dir))
+    {
+        set_download_dir(target_dir);
+        incomplete_dir_.clear();
+        current_dir_ = download_dir();
+        bump_io_state_version();
+        if (setme_state != nullptr)
+        {
+            *setme_state = TR_LOC_DONE;
+        }
+        if (completion.has_value())
+        {
+            finish_deferred_completion(*completion, true);
+        }
+        return;
+    }
+
+    is_moving_ = true;
+    move_target_dir_ = target_dir;
+    move_state_ = setme_state;
+    pending_completion_ = completion;
+    auto const gen = ++move_generation_;
+
+    session->local_data.move(
+        id(),
+        old_dir,
+        target_dir,
+        name(),
+        [sess = session, tor_id = id(), gen, old_dir, target_dir](tr_torrent_id_t /*id*/, tr_error const& error)
+        {
+            auto* const tor = sess->torrents().get(tor_id);
+            if (tor == nullptr || tor->is_deleting() || tor->move_generation_ != gen)
+            {
+                return;
+            }
+
+            tor->on_move_done(old_dir, target_dir, error);
+        });
+}
+
+void tr_torrent::on_move_done(std::string_view const old_dir, std::string_view const target_dir, tr_error const& error)
+{
+    TR_ASSERT(session->am_in_session_thread());
+    auto const lock = unique_lock();
+
+    is_moving_ = false;
+    move_target_dir_.clear();
+
+    auto* const setme_state = std::exchange(move_state_, nullptr);
+    auto const completion = std::exchange(pending_completion_, std::nullopt);
+    bool const ok = !error;
+
+    if (!ok)
+    {
+        this->error().set_local_error(
+            fmt::format(
+                fmt::runtime(_("Couldn't move '{old_path}' to '{path}': {error} ({error_code})")),
+                fmt::arg("old_path", old_dir),
+                fmt::arg("path", target_dir),
+                fmt::arg("error", error.message()),
+                fmt::arg("error_code", error.code())));
+        tr_torrentStop(this);
+    }
+    else
+    {
+        set_download_dir(target_dir);
+        incomplete_dir_.clear();
+        current_dir_ = download_dir();
+        bump_io_state_version();
     }
 
     if (setme_state != nullptr)
     {
         *setme_state = ok ? TR_LOC_DONE : TR_LOC_ERROR;
+    }
+
+    if (completion.has_value())
+    {
+        finish_deferred_completion(*completion, ok);
+    }
+
+    if (!std::empty(pending_locations_))
+    {
+        auto next = std::move(pending_locations_.front());
+        pending_locations_.pop_front();
+        set_location_in_session_thread(next.path, next.move_from_old_path, next.setme_state);
+    }
+
+    if (!is_moving_ && std::exchange(verify_after_move_, false))
+    {
+        tr_torrentVerify(this);
+    }
+}
+
+void tr_torrent::finish_deferred_completion(PendingCompletion const& completion, bool const move_ok)
+{
+    session->onTorrentCompletenessChanged(id(), completion.completeness, completion.was_running);
+    set_dirty();
+    mark_changed();
+    save_resume_file();
+
+    if (move_ok && is_done())
+    {
+        callScriptIfEnabled(this, TR_SCRIPT_ON_TORRENT_DONE);
+    }
+}
+
+void tr_torrent::cancel_moves_in_session_thread()
+{
+    TR_ASSERT(session->am_in_session_thread());
+    auto const lock = unique_lock();
+
+    auto const had_move = is_moving_ || !std::empty(pending_locations_) || move_state_ != nullptr ||
+        pending_completion_.has_value();
+
+    ++move_generation_;
+    is_moving_ = false;
+    verify_after_move_ = false;
+    move_target_dir_.clear();
+    pending_completion_.reset();
+
+    if (auto* const state = std::exchange(move_state_, nullptr); state != nullptr)
+    {
+        *state = TR_LOC_ERROR;
+    }
+
+    for (auto const& loc : pending_locations_)
+    {
+        if (loc.setme_state != nullptr)
+        {
+            *loc.setme_state = TR_LOC_ERROR;
+        }
+    }
+    pending_locations_.clear();
+
+    if (had_move)
+    {
+        session->local_data.cancel_moves(id());
     }
 }
 
@@ -1170,8 +1340,21 @@ void tr_torrent::set_location(std::string_view location, bool move_from_old_path
         *setme_state = TR_LOC_MOVING;
     }
 
-    session->run_in_session_thread([this, loc = std::string(location), move_from_old_path, setme_state]()
-                                   { set_location_in_session_thread(loc, move_from_old_path, setme_state); });
+    session->run_in_session_thread(
+        [sess = session, tor_id = id(), loc = std::string(location), move_from_old_path, setme_state]()
+        {
+            auto* const tor = sess->torrents().get(tor_id);
+            if (tor == nullptr || tor->is_deleting())
+            {
+                if (setme_state != nullptr)
+                {
+                    *setme_state = TR_LOC_ERROR;
+                }
+                return;
+            }
+
+            tor->set_location_in_session_thread(loc, move_from_old_path, setme_state);
+        });
 }
 
 void tr_torrentSetLocation(tr_torrent* tor, char const* location, bool move_from_old_path, int volatile* setme_state)
@@ -1617,6 +1800,12 @@ void tr_torrentVerify(tr_torrent* tor)
                 return;
             }
 
+            if (tor->is_moving())
+            {
+                tor->verify_after_move_ = true;
+                return;
+            }
+
             if (tor->is_running())
             {
                 tor->stop_now();
@@ -1888,7 +2077,10 @@ void tr_torrent::recheck_completeness()
 
         if (is_done())
         {
-            session->close_torrent_files(id());
+            if (!is_moving_)
+            {
+                session->close_torrent_files(id());
+            }
 
             if (recent_change)
             {
@@ -1899,12 +2091,31 @@ void tr_torrent::recheck_completeness()
             }
             date_done_ = tr_time();
 
-            if (current_dir() == incomplete_dir())
-            {
-                set_location(download_dir(), true, nullptr);
-            }
-
+            bool const needs_move = current_dir() == incomplete_dir();
             done_(this, recent_change);
+
+            if (needs_move || is_moving_)
+            {
+                set_dirty();
+                mark_changed();
+                auto const completion = PendingCompletion{ .completeness = completeness_, .was_running = was_running };
+                session->run_in_session_thread(
+                    [sess = session, tor_id = id(), target = std::string{ download_dir().sv() }, completion]()
+                    {
+                        auto* const tor = sess->torrents().get(tor_id);
+                        if (tor == nullptr || tor->is_deleting())
+                        {
+                            return;
+                        }
+
+                        tor->set_location_in_session_thread(target, true, nullptr, completion);
+                    });
+                return;
+            }
+        }
+        else
+        {
+            pending_completion_.reset();
         }
 
         session->onTorrentCompletenessChanged(id(), completeness_, was_running);
@@ -2571,6 +2782,10 @@ void tr_torrent::rename_path_in_session_thread(
     else if (auto const file_indices = renameFindAffectedFiles(this, oldpath); std::empty(file_indices))
     {
         error = EINVAL;
+    }
+    else if (is_moving())
+    {
+        error = EBUSY;
     }
     else
     {
