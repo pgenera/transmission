@@ -713,7 +713,7 @@ void tr_torrent::stop_now()
     stopped_(this);
     session->announcer_->stopTorrent(this);
 
-    session->close_torrent_files(id());
+    cancel_pending_io();
 
     if (!is_deleting_)
     {
@@ -859,6 +859,10 @@ void tr_torrent::on_metainfo_updated()
     file_priorities_ = tr_file_priorities{ &fpm_ };
     files_wanted_ = tr_files_wanted{ &fpm_ };
     checked_pieces_ = tr_bitfield{ size_t(piece_count()) };
+    pending_block_writes_ = tr_bitfield{ size_t(block_count()) };
+    checking_pieces_ = tr_bitfield{ size_t(piece_count()) };
+    ++io_epoch_;
+    ++io_state_version_;
 }
 
 void tr_torrent::on_metainfo_completed()
@@ -1126,6 +1130,7 @@ void tr_torrent::set_location_in_session_thread(std::string_view const path, boo
         {
             incomplete_dir_.clear();
             current_dir_ = download_dir();
+            bump_io_state_version();
         }
     }
 
@@ -1616,6 +1621,10 @@ void tr_torrentVerify(tr_torrent* tor)
             {
                 tor->stop_now();
             }
+            else
+            {
+                tor->cancel_pending_io();
+            }
 
             if (did_files_disappear(tor))
             {
@@ -1853,6 +1862,12 @@ void tr_torrent::recheck_completeness()
 
     if (auto const new_completeness = completion_.status(); completeness_ != new_completeness)
     {
+        if (new_completeness != TR_LEECH && (has_checking_pieces() || has_pending_block_writes()))
+        {
+            needs_completeness_check_ = true;
+            return;
+        }
+
         bool const recent_change = bytes_downloaded_.during_this_session() != 0U;
         bool const was_running = is_running();
 
@@ -2232,6 +2247,53 @@ void tr_torrent::on_piece_failed(tr_piece_index_t const piece)
     got_bad_piece_(this, piece);
 }
 
+void tr_torrent::cancel_pending_io()
+{
+    ++io_epoch_;
+    session->close_torrent_files(id());
+    pending_block_writes_.set_has_none();
+    if (has_checking_pieces())
+    {
+        for (tr_piece_index_t piece = 0, n = piece_count(); piece < n; ++piece)
+        {
+            if (checking_pieces_.test(piece))
+            {
+                completion_.remove_piece(piece);
+            }
+        }
+        checking_pieces_.set_has_none();
+    }
+}
+
+void tr_torrent::mark_piece_checked_result(tr_piece_index_t const piece, bool const checked)
+{
+    TR_ASSERT(piece < piece_count());
+    mark_changed();
+    set_dirty();
+    checked_pieces_.set(piece, checked);
+}
+
+void tr_torrent::on_piece_tested(tr_piece_index_t const piece, bool const pass)
+{
+    TR_ASSERT(session->am_in_session_thread());
+
+    if (!is_piece_checking(piece))
+    {
+        return;
+    }
+
+    checking_pieces_.unset(piece);
+    if (pass)
+    {
+        checked_pieces_.set(piece, true);
+        on_piece_completed(piece);
+    }
+    else
+    {
+        on_piece_failed(piece);
+    }
+}
+
 void tr_torrent::on_block_received(tr_block_index_t const block)
 {
     TR_ASSERT(session->am_in_session_thread());
@@ -2258,19 +2320,33 @@ void tr_torrent::on_block_received(tr_block_index_t const block)
     auto const last_piece = byte_loc(block_loc.byte + block_size(block) - 1).piece;
     for (auto piece = first_piece; piece <= last_piece; ++piece)
     {
-        if (!has_piece(piece))
+        if (!completion_.has_piece(piece) || is_piece_checking(piece))
         {
             continue;
         }
 
-        if (check_piece(piece))
-        {
-            on_piece_completed(piece);
-        }
-        else
-        {
-            on_piece_failed(piece);
-        }
+        checking_pieces_.set(piece);
+        auto* const sess = session;
+        auto const tor_id = id();
+        auto const epoch = io_epoch_;
+        sess->local_data.test_piece(
+            tor_id,
+            piece,
+            [sess, tor_id, epoch](
+                tr_torrent_id_t /*id*/,
+                tr_piece_index_t const tested_piece,
+                tr_error const& error,
+                std::optional<tr_sha1_digest_t> const hash)
+            {
+                auto* const tor = sess->torrents().get(tor_id);
+                if (tor == nullptr || tor->is_deleting_ || tor->io_epoch() != epoch)
+                {
+                    return;
+                }
+
+                auto const pass = !error && hash.has_value() && *hash == tor->piece_hash(tested_piece);
+                tor->on_piece_tested(tested_piece, pass);
+            });
     }
 }
 
@@ -2287,6 +2363,7 @@ std::string tr_torrentFindFile(tr_torrent const* tor, tr_file_index_t file_num)
 void tr_torrent::set_download_dir(std::string_view path, bool is_new_torrent)
 {
     download_dir_ = path;
+    bump_io_state_version();
     mark_edited();
     set_dirty();
     refresh_current_dir();
@@ -2333,6 +2410,7 @@ void tr_torrent::refresh_current_dir()
     TR_ASSERT(dir == download_dir() || dir == incomplete_dir());
 
     current_dir_ = dir;
+    bump_io_state_version();
 }
 
 // --- RENAME
@@ -2493,6 +2571,7 @@ void tr_torrent::rename_path_in_session_thread(
     }
     else
     {
+        session->close_torrent_files(id());
         error = renamePath(this, oldpath, newname);
 
         if (error == 0)

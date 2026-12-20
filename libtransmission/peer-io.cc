@@ -447,6 +447,12 @@ size_t tr_peerIo::try_read(size_t max)
         return {};
     }
 
+    if (session_->local_data.pending_write_bytes() >= tr::LocalData::WriteQueueHardLimitBytes)
+    {
+        set_enabled(Dir, false);
+        return {};
+    }
+
     // Do not read more than the bandwidth allows.
     // If there is no bandwidth left available, disable reads.
     max = bandwidth().clamp(Dir, max);
@@ -600,4 +606,14 @@ void tr_peerIo::read_uint32(uint32_t* setme)
     auto tmp = uint32_t{};
     read_bytes(&tmp, sizeof(tmp));
     *setme = ntohl(tmp);
+}
+
+bool tr_peerIo::has_bandwidth_left(tr_direction const dir) const noexcept
+{
+    if (dir == tr_direction::Down && session_->local_data.pending_write_bytes() >= tr::LocalData::WriteQueueHardLimitBytes)
+    {
+        return false;
+    }
+
+    return bandwidth_.clamp(dir, 1024) > 0;
 }

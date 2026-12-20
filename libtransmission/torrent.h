@@ -316,9 +316,9 @@ struct tr_torrent
         return completion_.has_metainfo();
     }
 
-    [[nodiscard]] constexpr auto has_all() const noexcept
+    [[nodiscard]] bool has_all() const noexcept
     {
-        return completion_.has_all();
+        return completion_.has_all() && (checking_pieces_.empty() || checking_pieces_.has_none());
     }
 
     [[nodiscard]] constexpr auto has_none() const noexcept
@@ -329,12 +329,21 @@ struct tr_torrent
     [[nodiscard]] auto has_file(tr_file_index_t file) const
     {
         auto const span = byte_span_for_file(file);
-        return completion_.count_has_bytes_in_span(span) == span.end - span.begin;
+        if (completion_.count_has_bytes_in_span(span) != span.end - span.begin)
+        {
+            return false;
+        }
+        if (checking_pieces_.empty() || checking_pieces_.has_none())
+        {
+            return true;
+        }
+        auto const [begin_piece, end_piece] = fpm_.piece_span_for_file(file);
+        return checking_pieces_.count(begin_piece, end_piece) == 0U;
     }
 
     [[nodiscard]] auto has_piece(tr_piece_index_t piece) const
     {
-        return completion_.has_piece(piece);
+        return completion_.has_piece(piece) && !is_piece_checking(piece);
     }
 
     [[nodiscard]] constexpr auto has_block(tr_block_index_t block) const
@@ -364,7 +373,18 @@ struct tr_torrent
 
     [[nodiscard]] auto create_piece_bitfield() const
     {
-        return completion_.create_piece_bitfield();
+        auto bytes = completion_.create_piece_bitfield();
+        if (!checking_pieces_.empty() && !checking_pieces_.has_none())
+        {
+            for (tr_piece_index_t piece = 0, n = piece_count(); piece < n; ++piece)
+            {
+                if (checking_pieces_.test(piece))
+                {
+                    bytes[piece / 8U] &= static_cast<uint8_t>(~(0x80U >> (piece % 8U)));
+                }
+            }
+        }
+        return bytes;
     }
 
     [[nodiscard]] constexpr bool is_done() const noexcept
@@ -484,7 +504,62 @@ struct tr_torrent
     void set_file_subpath(tr_file_index_t i, std::string_view subpath)
     {
         metainfo_.set_file_subpath(i, subpath);
+        bump_io_state_version();
     }
+
+    [[nodiscard]] bool is_block_write_pending(tr_block_index_t block) const
+    {
+        return pending_block_writes_.count() > 0U && pending_block_writes_.test(block);
+    }
+
+    [[nodiscard]] bool has_pending_block_writes() const noexcept
+    {
+        return pending_block_writes_.count() > 0U;
+    }
+
+    void mark_block_write_pending(tr_block_index_t block)
+    {
+        pending_block_writes_.set(block);
+    }
+
+    void clear_block_write_pending(tr_block_index_t block)
+    {
+        pending_block_writes_.unset(block);
+    }
+
+    [[nodiscard]] bool is_piece_checking(tr_piece_index_t piece) const
+    {
+        return checking_pieces_.count() > 0U && checking_pieces_.test(piece);
+    }
+
+    [[nodiscard]] bool has_checking_pieces() const noexcept
+    {
+        return checking_pieces_.count() > 0U;
+    }
+
+    [[nodiscard]] constexpr uint64_t io_epoch() const noexcept
+    {
+        return io_epoch_;
+    }
+
+    [[nodiscard]] constexpr uint64_t io_state_version() const noexcept
+    {
+        return io_state_version_;
+    }
+
+    constexpr void bump_io_state_version() noexcept
+    {
+        ++io_state_version_;
+    }
+
+    [[nodiscard]] constexpr bool is_deleting() const noexcept
+    {
+        return is_deleting_;
+    }
+
+    void mark_piece_checked_result(tr_piece_index_t piece, bool checked);
+    void cancel_pending_io();
+    void on_piece_tested(tr_piece_index_t piece, bool pass);
 
     [[nodiscard]] std::optional<tr_torrent_files::FoundFile> find_file(tr_file_index_t file_index) const;
 
@@ -621,6 +696,11 @@ struct tr_torrent
     }
 
     /// METAINFO - PIECE CHECKSUMS
+
+    [[nodiscard]] constexpr bool is_piece_checked(tr_piece_index_t piece) const
+    {
+        return checked_pieces_.test(piece);
+    }
 
     [[nodiscard]] bool ensure_piece_is_checked(tr_piece_index_t piece);
 
@@ -1181,11 +1261,6 @@ private:
         return n_secs;
     }
 
-    [[nodiscard]] constexpr bool is_piece_checked(tr_piece_index_t piece) const
-    {
-        return checked_pieces_.test(piece);
-    }
-
     [[nodiscard]] bool check_piece(tr_piece_index_t piece) const;
 
     [[nodiscard]] constexpr std::optional<uint16_t> effective_idle_limit_minutes() const noexcept
@@ -1256,6 +1331,7 @@ private:
         auto const lock = unique_lock();
 
         files_wanted_.set(files, n_files, wanted);
+        bump_io_state_version();
         completion_.invalidate_size_when_done();
         files_wanted_changed_(this, files, n_files, wanted);
 
@@ -1359,6 +1435,11 @@ private:
     // files' mtimes (file_mtimes_). If checked_pieces_.test(piece) is false,
     // it means that piece needs to be checked before its data is used.
     tr_bitfield checked_pieces_ = tr_bitfield{ 0 };
+
+    tr_bitfield pending_block_writes_ = tr_bitfield{ 0 };
+    tr_bitfield checking_pieces_ = tr_bitfield{ 0 };
+    uint64_t io_epoch_ = 0;
+    uint64_t io_state_version_ = 0;
 
     labels_t labels_;
 

@@ -9,9 +9,13 @@
 #error only libtransmission should #include this header.
 #endif
 
+#include <condition_variable>
 #include <cstddef> // for size_t
 #include <cstdint> // for uintX_t
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <utility>
 
@@ -19,10 +23,68 @@
 #include "libtransmission/lru-cache.h"
 #include "libtransmission/types.h"
 
-// A pool of open files that are cached while reading / writing torrents' data
+// A thread-safe pool of open files that are cached while reading / writing torrents' data.
+// Callers using acquire() keep the underlying descriptor alive until Handle is destroyed,
+// even if the cache evicts or closes the entry concurrently.
 class tr_open_files
 {
+private:
+    struct File
+    {
+        File(tr_sys_file_t fd, bool writable) noexcept
+            : fd_{ fd }
+            , writable_{ writable }
+        {
+        }
+        File(File const&) = delete;
+        File& operator=(File const&) = delete;
+        File(File&&) = delete;
+        File& operator=(File&&) = delete;
+        ~File();
+
+        tr_sys_file_t fd_ = TR_BAD_SYS_FILE;
+        bool writable_ = false;
+    };
+
 public:
+    class Handle
+    {
+    public:
+        Handle() noexcept = default;
+        explicit Handle(std::shared_ptr<File> file) noexcept
+            : file_{ std::move(file) }
+        {
+        }
+
+        [[nodiscard]] explicit operator bool() const noexcept
+        {
+            return file_ != nullptr && file_->fd_ != TR_BAD_SYS_FILE;
+        }
+
+        [[nodiscard]] tr_sys_file_t fd() const noexcept
+        {
+            return file_ != nullptr ? file_->fd_ : TR_BAD_SYS_FILE;
+        }
+
+        [[nodiscard]] tr_sys_file_t operator*() const noexcept
+        {
+            return fd();
+        }
+
+    private:
+        std::shared_ptr<File> file_;
+    };
+
+    [[nodiscard]] Handle acquire(tr_torrent_id_t tor_id, tr_file_index_t file_num, bool writable);
+
+    [[nodiscard]] Handle acquire(
+        tr_torrent_id_t tor_id,
+        tr_file_index_t file_num,
+        bool writable,
+        std::string_view filename,
+        tr_file_preallocation allocation,
+        uint64_t file_size);
+
     [[nodiscard]] std::optional<tr_sys_file_t> get(tr_torrent_id_t tor_id, tr_file_index_t file_num, bool writable);
 
     [[nodiscard]] std::optional<tr_sys_file_t> get(
@@ -45,27 +107,10 @@ private:
         return std::make_pair(tor_id, file_num);
     }
 
-    struct Val
-    {
-        Val() noexcept = default;
-        Val(Val const&) = delete;
-        Val& operator=(Val const&) = delete;
-        Val(Val&& that) noexcept
-        {
-            *this = std::move(that);
-        }
-        Val& operator=(Val&& that) noexcept
-        {
-            std::swap(this->fd_, that.fd_);
-            std::swap(this->writable_, that.writable_);
-            return *this;
-        }
-        ~Val();
+    static constexpr size_t MaxOpenFiles = 64U;
 
-        tr_sys_file_t fd_ = TR_BAD_SYS_FILE;
-        bool writable_ = false;
-    };
-
-    static constexpr size_t MaxOpenFiles = 32U;
-    tr_lru_cache<Key, Val, MaxOpenFiles> pool_;
+    std::mutex mutex_;
+    std::condition_variable opening_cv_;
+    std::set<Key> opening_;
+    tr_lru_cache<Key, std::shared_ptr<File>, MaxOpenFiles> pool_;
 };

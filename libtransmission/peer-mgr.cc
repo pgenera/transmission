@@ -422,12 +422,28 @@ public:
 
         [[nodiscard]] bool client_has_block(tr_block_index_t const block) const override
         {
-            return tor_.has_block(block);
+            return tor_.has_block(block) || tor_.is_block_write_pending(block);
         }
 
         [[nodiscard]] bool client_has_piece(tr_piece_index_t const piece) const override
         {
-            return tor_.has_blocks(block_span(piece));
+            auto const span = block_span(piece);
+            if (tor_.has_blocks(span))
+            {
+                return true;
+            }
+            if (!tor_.has_pending_block_writes())
+            {
+                return false;
+            }
+            for (auto block = span.begin; block < span.end; ++block)
+            {
+                if (!client_has_block(block))
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         [[nodiscard]] bool client_wants_piece(tr_piece_index_t const piece) const override
@@ -969,7 +985,6 @@ private:
                 peer->blocks_sent_to_client.add(tr_time(), 1);
                 peer->blame.set(loc.piece);
                 s->got_block(tor, loc.block); // put this line before calling tr_torrent callback
-                tor->on_block_received(loc.block);
             }
             break;
 

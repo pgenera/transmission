@@ -3,31 +3,58 @@
 // or any future license endorsed by Mnemosyne LLC.
 // License text can be found in the licenses/ folder.
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <deque>
+#include <functional>
+#include <limits>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <span>
+#include <string>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <utility>
+#include <vector>
+
+#include <fmt/format.h>
 
 #include "libtransmission/local-data.h"
 
+#include "libtransmission/block-info.h"
 #include "libtransmission/crypto-utils.h"
+#include "libtransmission/env.h"
 #include "libtransmission/error.h"
-#include "libtransmission/inout.h"
+#include "libtransmission/file-piece-map.h"
+#include "libtransmission/file.h"
+#include "libtransmission/log.h"
 #include "libtransmission/open-files.h"
+#include "libtransmission/session.h"
+#include "libtransmission/string-utils.h"
+#include "libtransmission/torrent-files.h"
 #include "libtransmission/torrent.h"
 #include "libtransmission/torrents.h"
+#include "libtransmission/tr-assert.h"
+#include "libtransmission/tr-strbuf.h"
 #include "libtransmission/transmission.h"
+#include "libtransmission/utils.h"
+
+using namespace std::literals;
 
 namespace tr
 {
 namespace
 {
-struct HashResult
-{
-    tr_error_code_t error = 0;
-    std::optional<tr_sha1_digest_t> hash;
-};
+
+std::atomic<uint64_t> global_enqueued_write_bytes_{ 0U };
 
 [[nodiscard]] tr_error make_error(tr_error_code_t err)
 {
@@ -40,49 +67,124 @@ struct HashResult
     return error;
 }
 
-[[nodiscard]] HashResult recalculate_hash(
-    LocalData::Backend& backend,
-    tr_torrent_id_t const id,
-    tr_block_info const block_info,
-    tr_piece_index_t const piece)
+[[nodiscard]] constexpr bool spans_overlap(tr_byte_span_t const& a, tr_byte_span_t const& b) noexcept
 {
-    TR_ASSERT(piece < block_info.piece_count());
+    return a.begin < b.end && b.begin < a.end;
+}
 
-    auto sha = tr_sha1{};
-    auto buffer = LocalData::BlockData{};
-
-    auto const [begin_byte, end_byte] = block_info.byte_span_for_piece(piece);
-    auto const [begin_block, end_block] = block_info.block_span_for_piece(piece);
-    [[maybe_unused]] auto n_bytes_checked = size_t{};
-    for (auto block = begin_block; block < end_block; ++block)
+bool read_entire_buf(tr_sys_file_t const fd, uint64_t file_offset, std::span<uint8_t> buf, tr_error& error)
+{
+    while (!std::empty(buf))
     {
-        auto const byte_span = block_info.byte_span_for_block(block);
-
-        buffer.clear();
-        if (auto const err = backend.read(id, byte_span, buffer); err != 0)
+        auto n_read = uint64_t{};
+        if (!tr_sys_file_read_at(fd, std::data(buf), std::size(buf), file_offset, &n_read, &error) || n_read == 0U)
         {
-            return { .error = err, .hash = {} };
+            if (!error)
+            {
+                error.set_from_errno(EIO);
+            }
+            return false;
         }
 
-        auto* begin = std::data(buffer);
-        auto* end = begin + byte_span.size();
-
-        if (block == begin_block)
-        {
-            begin += (begin_byte - byte_span.begin);
-        }
-        if (block + 1U == end_block)
-        {
-            end -= (byte_span.end - end_byte);
-        }
-
-        sha.add(begin, end - begin);
-        n_bytes_checked += (end - begin);
+        buf = buf.subspan(n_read);
+        file_offset += n_read;
     }
 
-    TR_ASSERT(block_info.piece_size(piece) == n_bytes_checked);
-    return { .error = 0, .hash = sha.finish() };
+    return true;
 }
+
+bool write_entire_buf(tr_sys_file_t const fd, uint64_t file_offset, std::span<uint8_t const> buf, tr_error& error)
+{
+    while (!std::empty(buf))
+    {
+        auto n_written = uint64_t{};
+        if (!tr_sys_file_write_at(fd, std::data(buf), std::size(buf), file_offset, &n_written, &error) || n_written == 0U)
+        {
+            if (!error)
+            {
+                error.set_from_errno(EIO);
+            }
+            return false;
+        }
+
+        buf = buf.subspan(n_written);
+        file_offset += n_written;
+    }
+
+    return true;
+}
+
+struct TorrentIoSnapshot
+{
+    tr_torrent_id_t id = 0;
+    uint64_t version = 0;
+    tr_session* session = nullptr;
+    tr_block_info block_info;
+    tr_file_piece_map fpm;
+    tr_torrent_files files;
+    std::vector<bool> files_wanted;
+    std::string download_dir;
+    std::string incomplete_dir;
+    std::string current_dir;
+    std::string name;
+    tr_file_preallocation preallocation_mode = tr_file_preallocation::Sparse;
+    bool incomplete_file_naming_enabled = false;
+
+    explicit TorrentIoSnapshot(tr_torrent const& tor)
+        : id{ tor.id() }
+        , version{ tor.io_state_version() }
+        , session{ tor.session }
+        , block_info{ tor.block_info() }
+        , fpm{ tor.block_info(), nullptr, 0U }
+        , files{ tor.files() }
+        , download_dir{ tor.download_dir().sv() }
+        , incomplete_dir{ tor.incomplete_dir().sv() }
+        , current_dir{ tor.current_dir().sv() }
+        , name{ tor.name() }
+        , preallocation_mode{ tor.session != nullptr ? tor.session->preallocationMode() : tr_file_preallocation::None }
+        , incomplete_file_naming_enabled{ tor.session != nullptr && tor.session->isIncompleteFileNamingEnabled() }
+    {
+        auto const n_files = files.file_count();
+        auto file_sizes = std::vector<uint64_t>{};
+        file_sizes.reserve(n_files);
+        files_wanted.reserve(n_files);
+        for (tr_file_index_t i = 0; i < n_files; ++i)
+        {
+            file_sizes.push_back(files.file_size(i));
+            files_wanted.push_back(tor.file_is_wanted(i));
+        }
+
+        fpm = tr_file_piece_map{ block_info, std::data(file_sizes), std::size(file_sizes) };
+    }
+
+    [[nodiscard]] bool is_in_torrent(uint64_t const byte_offset, uint64_t const len) const noexcept
+    {
+        auto const total_size = block_info.total_size();
+        return byte_offset < total_size && len <= total_size - byte_offset;
+    }
+
+    [[nodiscard]] bool file_is_wanted(tr_file_index_t const file_index) const noexcept
+    {
+        return file_index < std::size(files_wanted) && files_wanted[file_index];
+    }
+
+    [[nodiscard]] std::optional<tr_torrent_files::FoundFile> find_file(tr_file_index_t const file_index) const
+    {
+        auto paths = std::array<std::string_view, 2>{};
+        auto n_paths = size_t{};
+
+        if (!std::empty(download_dir))
+        {
+            paths[n_paths++] = download_dir;
+        }
+        if (!std::empty(incomplete_dir))
+        {
+            paths[n_paths++] = incomplete_dir;
+        }
+
+        return files.find(file_index, std::data(paths), n_paths);
+    }
+};
 
 class DefaultBackend final : public LocalData::Backend
 {
@@ -91,6 +193,58 @@ public:
         : open_files_{ open_files }
         , torrents_{ torrents }
     {
+    }
+
+    void set_post_callback(LocalData::PostCallback post_callback) override
+    {
+        post_callback_ = std::move(post_callback);
+    }
+
+    void prepare_torrent(tr_torrent_id_t const id) override
+    {
+        auto const* const tor = torrents_.get(id);
+        if (tor == nullptr || tor->session == nullptr)
+        {
+            forget_torrent(id);
+            return;
+        }
+
+        auto const version = tor->io_state_version();
+        auto const prealloc = tor->session->preallocationMode();
+        auto const incomplete_naming = tor->session->isIncompleteFileNamingEnabled();
+
+        {
+            auto const lock = std::scoped_lock{ snapshots_mutex_ };
+            if (auto const iter = snapshots_.find(id); iter != std::end(snapshots_))
+            {
+                auto const& existing = iter->second;
+                if (existing->version == version && existing->preallocation_mode == prealloc &&
+                    existing->incomplete_file_naming_enabled == incomplete_naming)
+                {
+                    return;
+                }
+            }
+        }
+
+        auto snapshot = std::make_shared<TorrentIoSnapshot const>(*tor);
+        auto const lock = std::scoped_lock{ snapshots_mutex_ };
+        snapshots_.insert_or_assign(id, std::move(snapshot));
+    }
+
+    void forget_torrent(tr_torrent_id_t const id) override
+    {
+        auto const lock = std::scoped_lock{ snapshots_mutex_ };
+        snapshots_.erase(id);
+    }
+
+    [[nodiscard]] tr_byte_span_t piece_byte_span(tr_torrent_id_t const id, tr_piece_index_t const piece) const override
+    {
+        if (auto const snapshot = get_snapshot(id); snapshot != nullptr && piece < snapshot->block_info.piece_count())
+        {
+            return snapshot->block_info.byte_span_for_piece(piece);
+        }
+
+        return { .begin = 0U, .end = std::numeric_limits<uint64_t>::max() };
     }
 
     [[nodiscard]] tr_error_code_t read(tr_torrent_id_t const id, tr_byte_span_t const byte_span, LocalData::BlockData& setme)
@@ -108,15 +262,28 @@ public:
         }
         auto const span_size = static_cast<size_t>(len);
 
-        auto const* const tor = torrents_.get(id);
-        if (tor == nullptr)
+        auto const snapshot = get_snapshot(id);
+        if (snapshot == nullptr || !snapshot->is_in_torrent(byte_span.begin, span_size))
         {
             return TR_ERROR_EINVAL;
         }
 
-        auto const loc = tor->block_info().byte_loc(byte_span.begin);
         setme.resize(span_size);
-        return tr_ioRead(*tor, open_files_, loc, std::span{ std::data(setme), span_size });
+        auto error = tr_error{};
+        auto [file_index, file_offset] = snapshot->fpm.file_offset(byte_span.begin);
+        auto buf = std::span{ std::data(setme), span_size };
+        while (!std::empty(buf) && !error && file_index < snapshot->files.file_count())
+        {
+            auto const bytes_this_pass = std::min<uint64_t>(
+                std::size(buf),
+                snapshot->files.file_size(file_index) - file_offset);
+            read_bytes(*snapshot, file_index, file_offset, buf.first(bytes_this_pass), error);
+            buf = buf.subspan(bytes_this_pass);
+            ++file_index;
+            file_offset = 0U;
+        }
+
+        return error.code();
     }
 
     [[nodiscard]] tr_error_code_t test_piece(
@@ -124,19 +291,55 @@ public:
         tr_piece_index_t const piece,
         tr_sha1_digest_t& setme_hash) override
     {
-        auto const* const tor = torrents_.get(id);
-        if (tor == nullptr || piece >= tor->piece_count())
+        auto const snapshot = get_snapshot(id);
+        if (snapshot == nullptr || piece >= snapshot->block_info.piece_count())
         {
             return TR_ERROR_EINVAL;
         }
 
-        auto const result = recalculate_hash(*this, id, tor->block_info(), piece);
-        if (!result.hash)
+        // Read and hash pieces in 256 KiB chunks to minimize pread and fd-pool overhead.
+        static constexpr size_t ChunkSize = 256U * 1024U;
+        thread_local auto buffer = std::array<uint8_t, ChunkSize>{};
+
+        auto sha = tr_sha1{};
+        auto const [begin_byte, end_byte] = snapshot->block_info.byte_span_for_piece(piece);
+        auto bytes_left = end_byte - begin_byte;
+        auto [file_index, file_offset] = snapshot->fpm.file_offset(begin_byte);
+        auto error = tr_error{};
+
+        while (bytes_left > 0U && !error && file_index < snapshot->files.file_count())
         {
-            return result.error != 0 ? result.error : EIO;
+            auto const file_size = snapshot->files.file_size(file_index);
+            if (file_size == 0U || file_offset >= file_size)
+            {
+                ++file_index;
+                file_offset = 0U;
+                continue;
+            }
+
+            auto const chunk_size = static_cast<size_t>(std::min({ bytes_left, file_size - file_offset, uint64_t{ ChunkSize } }));
+            read_bytes(*snapshot, file_index, file_offset, std::span{ std::data(buffer), chunk_size }, error);
+            if (error)
+            {
+                return error.code();
+            }
+
+            sha.add(std::data(buffer), chunk_size);
+            bytes_left -= chunk_size;
+            file_offset += chunk_size;
+            if (file_offset >= file_size)
+            {
+                ++file_index;
+                file_offset = 0U;
+            }
         }
 
-        setme_hash = *result.hash;
+        if (error)
+        {
+            return error.code();
+        }
+
+        setme_hash = sha.finish();
         return 0;
     }
 
@@ -157,14 +360,27 @@ public:
         }
         auto const span_size = static_cast<size_t>(len);
 
-        auto* const tor = torrents_.get(id);
-        if (tor == nullptr)
+        auto const snapshot = get_snapshot(id);
+        if (snapshot == nullptr || !snapshot->is_in_torrent(byte_span.begin, span_size))
         {
             return TR_ERROR_EINVAL;
         }
 
-        auto const loc = tor->block_info().byte_loc(byte_span.begin);
-        return tr_ioWrite(*tor, open_files_, loc, std::span{ std::data(data), span_size });
+        auto error = tr_error{};
+        auto [file_index, file_offset] = snapshot->fpm.file_offset(byte_span.begin);
+        auto buf = std::span{ std::data(data), span_size };
+        while (!std::empty(buf) && !error && file_index < snapshot->files.file_count())
+        {
+            auto const bytes_this_pass = std::min<uint64_t>(
+                std::size(buf),
+                snapshot->files.file_size(file_index) - file_offset);
+            write_bytes(*snapshot, file_index, file_offset, buf.first(bytes_this_pass), error);
+            buf = buf.subspan(bytes_this_pass);
+            ++file_index;
+            file_offset = 0U;
+        }
+
+        return error.code();
     }
 
     [[nodiscard]] tr_error_code_t move(
@@ -173,14 +389,14 @@ public:
         std::string_view const parent,
         std::string_view const parent_name) override
     {
-        auto* const tor = torrents_.get(id);
-        if (tor == nullptr)
+        auto const snapshot = get_snapshot(id);
+        if (snapshot == nullptr)
         {
             return TR_ERROR_EINVAL;
         }
 
         auto error = tr_error{};
-        if (tor->files().move(old_parent, parent, parent_name, &error))
+        if (snapshot->files.move(old_parent, parent, parent_name, &error))
         {
             return 0;
         }
@@ -241,83 +457,756 @@ public:
     }
 
 private:
+    [[nodiscard]] std::shared_ptr<TorrentIoSnapshot const> get_snapshot(tr_torrent_id_t const id) const
+    {
+        auto const lock = std::scoped_lock{ snapshots_mutex_ };
+        if (auto const iter = snapshots_.find(id); iter != std::end(snapshots_))
+        {
+            return iter->second;
+        }
+
+        return {};
+    }
+
+    [[nodiscard]] tr_open_files::Handle get_fd(
+        TorrentIoSnapshot const& snapshot,
+        bool const writable,
+        tr_file_index_t const file_index,
+        tr_error& error)
+    {
+        if (auto fd = open_files_.acquire(snapshot.id, file_index, writable); fd)
+        {
+            return fd;
+        }
+
+        auto const file_size = snapshot.files.file_size(file_index);
+        auto const prealloc = writable && snapshot.file_is_wanted(file_index) ? snapshot.preallocation_mode :
+                                                                                tr_file_preallocation::None;
+        if (auto const found = snapshot.find_file(file_index); found)
+        {
+            auto fd = open_files_.acquire(snapshot.id, file_index, writable, found->filename(), prealloc, file_size);
+            if (!fd)
+            {
+                auto const err = errno != 0 ? errno : EIO;
+                error.set(
+                    err,
+                    fmt::format(
+                        fmt::runtime(_("Couldn't get '{path}': {error} ({error_code})")),
+                        fmt::arg("path", snapshot.files.path(file_index)),
+                        fmt::arg("error", tr_strerror(err)),
+                        fmt::arg("error_code", err)));
+            }
+            return fd;
+        }
+
+        auto err = ENOENT;
+        if (writable)
+        {
+            auto const suffix = snapshot.incomplete_file_naming_enabled ? tr_torrent_files::PartialFileSuffix : ""sv;
+            auto const filename = tr_pathbuf{ snapshot.current_dir, '/', snapshot.files.path(file_index), suffix };
+            if (auto fd = open_files_.acquire(snapshot.id, file_index, writable, filename, prealloc, file_size); fd)
+            {
+                notify_file_created(snapshot.session);
+                return fd;
+            }
+
+            err = errno != 0 ? errno : EIO;
+        }
+
+        error.set(
+            err,
+            fmt::format(
+                fmt::runtime(_("Couldn't get '{path}': {error} ({error_code})")),
+                fmt::arg("path", snapshot.files.path(file_index)),
+                fmt::arg("error", tr_strerror(err)),
+                fmt::arg("error_code", err)));
+        return {};
+    }
+
+    void notify_file_created(tr_session* const session) const
+    {
+        if (session == nullptr)
+        {
+            return;
+        }
+
+        if (post_callback_)
+        {
+            post_callback_([session]() { session->add_file_created(); });
+        }
+        else
+        {
+            session->add_file_created();
+        }
+    }
+
+    void read_bytes(
+        TorrentIoSnapshot const& snapshot,
+        tr_file_index_t const file_index,
+        uint64_t const file_offset,
+        std::span<uint8_t> buf,
+        tr_error& error)
+    {
+        auto const file_size = snapshot.files.file_size(file_index);
+        if (file_size == 0U)
+        {
+            return;
+        }
+
+        auto const fd = get_fd(snapshot, false, file_index, error);
+        if (!fd || error)
+        {
+            return;
+        }
+
+        read_entire_buf(*fd, file_offset, buf, error);
+        if (error)
+        {
+            tr_logAddError(
+                fmt::format(
+                    fmt::runtime(_("Couldn't read '{path}': {error} ({error_code})")),
+                    fmt::arg("path", snapshot.files.path(file_index)),
+                    fmt::arg("error", error.message()),
+                    fmt::arg("error_code", error.code())),
+                snapshot.name);
+        }
+    }
+
+    void write_bytes(
+        TorrentIoSnapshot const& snapshot,
+        tr_file_index_t const file_index,
+        uint64_t const file_offset,
+        std::span<uint8_t const> buf,
+        tr_error& error)
+    {
+        auto const file_size = snapshot.files.file_size(file_index);
+        if (file_size == 0U)
+        {
+            return;
+        }
+
+        auto const fd = get_fd(snapshot, true, file_index, error);
+        if (!fd || error)
+        {
+            return;
+        }
+
+        write_entire_buf(*fd, file_offset, buf, error);
+        if (error)
+        {
+            tr_logAddError(
+                fmt::format(
+                    fmt::runtime(_("Couldn't save '{path}': {error} ({error_code})")),
+                    fmt::arg("path", snapshot.files.path(file_index)),
+                    fmt::arg("error", error.message()),
+                    fmt::arg("error_code", error.code())),
+                snapshot.name);
+        }
+    }
+
     tr_open_files& open_files_;
     tr_torrents const& torrents_;
+    LocalData::PostCallback post_callback_;
+
+    mutable std::mutex snapshots_mutex_;
+    std::unordered_map<tr_torrent_id_t, std::shared_ptr<TorrentIoSnapshot const>> snapshots_;
 };
 
 } // namespace
 
-LocalData::LocalData(tr_torrents const& torrents, tr_open_files& open_files, [[maybe_unused]] size_t worker_count)
-    : backend_{ std::make_unique<DefaultBackend>(torrents, open_files) }
+class LocalData::Impl
+{
+public:
+    Impl(std::unique_ptr<Backend> backend, size_t worker_count, PostCallback post_callback)
+        : backend_{ std::move(backend) }
+        , post_callback_{ std::move(post_callback) }
+        , worker_count_{ worker_count }
+    {
+        backend_->set_post_callback(post_callback_);
+
+        workers_.reserve(worker_count_);
+        for (size_t i = 0; i < worker_count_; ++i)
+        {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~Impl()
+    {
+        shutdown();
+    }
+
+    Impl(Impl const&) = delete;
+    Impl(Impl&&) = delete;
+    Impl& operator=(Impl const&) = delete;
+    Impl& operator=(Impl&&) = delete;
+
+    void read(tr_torrent_id_t const id, tr_byte_span_t const byte_span, OnRead on_read)
+    {
+        backend_->prepare_torrent(id);
+
+        if (worker_count_ == 0U)
+        {
+            auto data = std::make_unique<BlockData>();
+            auto const err = backend_->read(id, byte_span, *data);
+            if (err != 0)
+            {
+                data.reset();
+            }
+
+            if (on_read)
+            {
+                auto shared_data = std::make_shared<std::unique_ptr<BlockData>>(std::move(data));
+                dispatch(
+                    [cb = std::move(on_read), id, byte_span, err, shared_data = std::move(shared_data)]() mutable
+                    { std::move(cb)(id, byte_span, make_error(err), std::move(*shared_data)); });
+            }
+            return;
+        }
+
+        auto task = Task{};
+        task.kind = TaskKind::Read;
+        task.tor_id = id;
+        task.span = byte_span;
+        task.on_read = std::move(on_read);
+        enqueue(std::move(task));
+    }
+
+    void test_piece(tr_torrent_id_t const id, tr_piece_index_t const piece, OnTest on_test)
+    {
+        backend_->prepare_torrent(id);
+
+        if (worker_count_ == 0U)
+        {
+            auto hash = tr_sha1_digest_t{};
+            auto const err = backend_->test_piece(id, piece, hash);
+            if (on_test)
+            {
+                dispatch(
+                    [cb = std::move(on_test), id, piece, err, hash]() mutable
+                    {
+                        std::move(cb)(
+                            id,
+                            piece,
+                            make_error(err),
+                            err == 0 ? std::optional<tr_sha1_digest_t>{ hash } : std::nullopt);
+                    });
+            }
+            return;
+        }
+
+        auto task = Task{};
+        task.kind = TaskKind::TestPiece;
+        task.tor_id = id;
+        task.piece = piece;
+        task.span = backend_->piece_byte_span(id, piece);
+        task.on_test = std::move(on_test);
+        enqueue(std::move(task));
+    }
+
+    void write(
+        tr_torrent_id_t const id,
+        tr_byte_span_t const byte_span,
+        std::unique_ptr<BlockData> data,
+        OnWrite on_write)
+    {
+        backend_->prepare_torrent(id);
+
+        if (data == nullptr)
+        {
+            if (on_write)
+            {
+                dispatch(
+                    [cb = std::move(on_write), id, byte_span]() mutable
+                    { std::move(cb)(id, byte_span, make_error(TR_ERROR_EINVAL)); });
+            }
+            return;
+        }
+
+        if (worker_count_ == 0U)
+        {
+            auto const err = backend_->write(id, byte_span, *data);
+            if (on_write)
+            {
+                dispatch([cb = std::move(on_write), id, byte_span, err]() mutable { std::move(cb)(id, byte_span, make_error(err)); });
+            }
+            return;
+        }
+
+        auto task = Task{};
+        task.kind = TaskKind::Write;
+        task.tor_id = id;
+        task.span = byte_span;
+        task.write_bytes = byte_span.is_valid() ? byte_span.size() : 0U;
+        task.data = std::move(data);
+        task.on_write = std::move(on_write);
+        enqueue(std::move(task));
+    }
+
+    void move(
+        tr_torrent_id_t const id,
+        std::string_view const old_parent,
+        std::string_view const parent,
+        std::string_view const parent_name,
+        OnMove on_move)
+    {
+        backend_->prepare_torrent(id);
+
+        if (worker_count_ == 0U)
+        {
+            auto const err = backend_->move(id, old_parent, parent, parent_name);
+            if (on_move)
+            {
+                dispatch([cb = std::move(on_move), id, err]() mutable { std::move(cb)(id, make_error(err)); });
+            }
+            return;
+        }
+
+        auto task = Task{};
+        task.kind = TaskKind::Move;
+        task.tor_id = id;
+        task.span = { .begin = 0U, .end = std::numeric_limits<uint64_t>::max() };
+        task.old_parent = std::string{ old_parent };
+        task.parent = std::string{ parent };
+        task.parent_name = std::string{ parent_name };
+        task.on_move = std::move(on_move);
+        enqueue(std::move(task));
+    }
+
+    void close_torrent(tr_torrent_id_t const tor_id)
+    {
+        drain_torrent(tor_id);
+        backend_->close_torrent(tor_id);
+        backend_->forget_torrent(tor_id);
+    }
+
+    void close_file(tr_torrent_id_t const tor_id, tr_file_index_t const file_num)
+    {
+        drain_torrent(tor_id);
+        backend_->close_file(tor_id, file_num);
+    }
+
+    void close_all()
+    {
+        drain_all();
+        backend_->close_all();
+    }
+
+    void remove(tr_torrent_id_t const id, tr_torrent_remove_func remove_func)
+    {
+        drain_torrent(id);
+        static_cast<void>(backend_->remove(id, std::move(remove_func)));
+    }
+
+    void rename(
+        tr_torrent_id_t const id,
+        std::string_view const oldpath,
+        std::string_view const newname,
+        tr_torrent_rename_done_func callback)
+    {
+        drain_torrent(id);
+        backend_->rename(id, oldpath, newname, std::move(callback));
+    }
+
+    void shutdown()
+    {
+        drain_all();
+
+        {
+            auto const lock = std::scoped_lock{ mutex_ };
+            if (stopping_)
+            {
+                return;
+            }
+            stopping_ = true;
+            worker_cv_.notify_all();
+        }
+
+        for (auto& worker : workers_)
+        {
+            if (worker.joinable())
+            {
+                worker.join();
+            }
+        }
+        workers_.clear();
+    }
+
+    [[nodiscard]] size_t worker_count() const noexcept
+    {
+        return worker_count_;
+    }
+
+    [[nodiscard]] uint64_t pending_write_bytes() const noexcept
+    {
+        return local_enqueued_write_bytes_.load(std::memory_order_relaxed);
+    }
+
+private:
+    enum class TaskKind : uint8_t
+    {
+        Read,
+        TestPiece,
+        Write,
+        Move,
+    };
+
+    struct Task
+    {
+        TaskKind kind = TaskKind::Read;
+        tr_torrent_id_t tor_id = 0;
+        tr_piece_index_t piece = 0;
+        tr_byte_span_t span{};
+        uint64_t write_bytes = 0U;
+        uint64_t seq = 0U;
+        std::unique_ptr<BlockData> data;
+        std::string old_parent;
+        std::string parent;
+        std::string parent_name;
+        OnRead on_read;
+        OnTest on_test;
+        OnWrite on_write;
+        OnMove on_move;
+    };
+
+    struct ActiveTask
+    {
+        uint64_t seq = 0U;
+        tr_torrent_id_t tor_id = 0;
+        TaskKind kind = TaskKind::Read;
+        tr_byte_span_t span{};
+    };
+
+    [[nodiscard]] static bool tasks_conflict(
+        TaskKind const earlier_kind,
+        tr_byte_span_t const& earlier_span,
+        TaskKind const later_kind,
+        tr_byte_span_t const& later_span) noexcept
+    {
+        if (earlier_kind == TaskKind::Move || later_kind == TaskKind::Move)
+        {
+            return true;
+        }
+
+        if (!spans_overlap(earlier_span, later_span))
+        {
+            return false;
+        }
+
+        return earlier_kind == TaskKind::Write || later_kind == TaskKind::Write;
+    }
+
+    [[nodiscard]] bool can_run_locked(size_t const candidate_idx) const noexcept
+    {
+        auto const& candidate = queue_[candidate_idx];
+
+        for (auto const& act : active_)
+        {
+            if (act.tor_id == candidate.tor_id && tasks_conflict(act.kind, act.span, candidate.kind, candidate.span))
+            {
+                return false;
+            }
+        }
+
+        for (size_t i = 0; i < candidate_idx; ++i)
+        {
+            auto const& earlier = queue_[i];
+            if (earlier.tor_id == candidate.tor_id &&
+                tasks_conflict(earlier.kind, earlier.span, candidate.kind, candidate.span))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    void dispatch(std::function<void()> fn) const
+    {
+        if (post_callback_)
+        {
+            post_callback_(std::move(fn));
+        }
+        else
+        {
+            fn();
+        }
+    }
+
+    void add_write_bytes(uint64_t const n) noexcept
+    {
+        if (n > 0U)
+        {
+            local_enqueued_write_bytes_.fetch_add(n, std::memory_order_relaxed);
+            global_enqueued_write_bytes_.fetch_add(n, std::memory_order_relaxed);
+        }
+    }
+
+    void sub_write_bytes(uint64_t const n) noexcept
+    {
+        if (n > 0U)
+        {
+            local_enqueued_write_bytes_.fetch_sub(n, std::memory_order_relaxed);
+            global_enqueued_write_bytes_.fetch_sub(n, std::memory_order_relaxed);
+        }
+    }
+
+    void enqueue(Task task)
+    {
+        auto const write_bytes = task.write_bytes;
+        auto const tor_id = task.tor_id;
+
+        {
+            auto const lock = std::scoped_lock{ mutex_ };
+            TR_ASSERT(!stopping_);
+            task.seq = next_seq_++;
+            queue_.emplace_back(std::move(task));
+            ++torrent_pending_[tor_id];
+            ++total_pending_;
+            add_write_bytes(write_bytes);
+        }
+
+        worker_cv_.notify_one();
+    }
+
+    std::optional<Task> pop_next_runnable_locked()
+    {
+        static constexpr size_t MaxScanDepth = 64U;
+        auto const limit = std::min(std::size(queue_), MaxScanDepth);
+        for (size_t i = 0; i < limit; ++i)
+        {
+            if (can_run_locked(i))
+            {
+                auto task = std::move(queue_[i]);
+                queue_.erase(std::begin(queue_) + static_cast<std::ptrdiff_t>(i));
+                active_.push_back({ .seq = task.seq, .tor_id = task.tor_id, .kind = task.kind, .span = task.span });
+                return task;
+            }
+        }
+
+        return std::nullopt;
+    }
+
+    void execute_task(Task task)
+    {
+        auto const tor_id = task.tor_id;
+        auto const seq = task.seq;
+        std::function<void()> completion;
+
+        switch (task.kind)
+        {
+        case TaskKind::Read:
+            {
+                auto data = std::make_unique<BlockData>();
+                auto const err = backend_->read(tor_id, task.span, *data);
+                if (err != 0)
+                {
+                    data.reset();
+                }
+
+                if (task.on_read)
+                {
+                    auto shared_data = std::make_shared<std::unique_ptr<BlockData>>(std::move(data));
+                    completion =
+                        [cb = std::move(task.on_read), tor_id, span = task.span, err, shared_data = std::move(shared_data)]() mutable
+                    { std::move(cb)(tor_id, span, make_error(err), std::move(*shared_data)); };
+                }
+                break;
+            }
+
+        case TaskKind::TestPiece:
+            {
+                auto hash = tr_sha1_digest_t{};
+                auto const err = backend_->test_piece(tor_id, task.piece, hash);
+                if (task.on_test)
+                {
+                    completion = [cb = std::move(task.on_test), tor_id, piece = task.piece, err, hash]() mutable
+                    {
+                        std::move(cb)(
+                            tor_id,
+                            piece,
+                            make_error(err),
+                            err == 0 ? std::optional<tr_sha1_digest_t>{ hash } : std::nullopt);
+                    };
+                }
+                break;
+            }
+
+        case TaskKind::Write:
+            {
+                auto const err = backend_->write(tor_id, task.span, *task.data);
+                sub_write_bytes(task.write_bytes);
+                task.data.reset();
+                if (task.on_write)
+                {
+                    completion = [cb = std::move(task.on_write), tor_id, span = task.span, err]() mutable
+                    { std::move(cb)(tor_id, span, make_error(err)); };
+                }
+                break;
+            }
+
+        case TaskKind::Move:
+            {
+                auto const err = backend_->move(tor_id, task.old_parent, task.parent, task.parent_name);
+                if (task.on_move)
+                {
+                    completion = [cb = std::move(task.on_move), tor_id, err]() mutable
+                    { std::move(cb)(tor_id, make_error(err)); };
+                }
+                break;
+            }
+        }
+
+        // Remove from active_ before dispatching so non-conflicting queued tasks can proceed immediately.
+        {
+            auto const lock = std::scoped_lock{ mutex_ };
+            std::erase_if(active_, [seq](ActiveTask const& act) { return act.seq == seq; });
+        }
+        worker_cv_.notify_all();
+
+        if (completion)
+        {
+            dispatch(std::move(completion));
+        }
+
+        bool notify_drain = false;
+        {
+            auto const lock = std::scoped_lock{ mutex_ };
+            if (auto const iter = torrent_pending_.find(tor_id); iter != std::end(torrent_pending_))
+            {
+                if (--iter->second == 0U)
+                {
+                    torrent_pending_.erase(iter);
+                    notify_drain = true;
+                }
+            }
+            if (--total_pending_ == 0U)
+            {
+                notify_drain = true;
+            }
+        }
+
+        if (notify_drain)
+        {
+            drain_cv_.notify_all();
+        }
+    }
+
+    void worker_loop()
+    {
+        for (;;)
+        {
+            auto next = std::optional<Task>{};
+            {
+                auto lock = std::unique_lock{ mutex_ };
+                for (;;)
+                {
+                    if ((next = pop_next_runnable_locked()))
+                    {
+                        break;
+                    }
+
+                    if (stopping_ && std::empty(queue_))
+                    {
+                        return;
+                    }
+
+                    worker_cv_.wait(lock);
+                }
+            }
+
+            execute_task(std::move(*next));
+        }
+    }
+
+    void drain_torrent(tr_torrent_id_t const tor_id)
+    {
+        if (worker_count_ == 0U)
+        {
+            return;
+        }
+
+        auto lock = std::unique_lock{ mutex_ };
+        drain_cv_.wait(lock, [this, tor_id]() { return !torrent_pending_.contains(tor_id); });
+    }
+
+    void drain_all()
+    {
+        if (worker_count_ == 0U)
+        {
+            return;
+        }
+
+        auto lock = std::unique_lock{ mutex_ };
+        drain_cv_.wait(lock, [this]() { return total_pending_ == 0U; });
+    }
+
+    std::unique_ptr<Backend> backend_;
+    PostCallback post_callback_;
+    size_t const worker_count_;
+
+    std::mutex mutex_;
+    std::condition_variable worker_cv_;
+    std::condition_variable drain_cv_;
+    std::deque<Task> queue_;
+    std::vector<ActiveTask> active_;
+    std::unordered_map<tr_torrent_id_t, size_t> torrent_pending_;
+    size_t total_pending_ = 0U;
+    uint64_t next_seq_ = 1U;
+    bool stopping_ = false;
+    std::atomic<uint64_t> local_enqueued_write_bytes_{ 0U };
+
+    std::vector<std::thread> workers_;
+};
+
+LocalData::LocalData(
+    tr_torrents const& torrents,
+    tr_open_files& open_files,
+    size_t worker_count,
+    PostCallback post_callback)
+    : impl_{ std::make_unique<Impl>(std::make_unique<DefaultBackend>(torrents, open_files), worker_count, std::move(post_callback)) }
 {
 }
 
-LocalData::LocalData(std::unique_ptr<Backend> backend, [[maybe_unused]] size_t worker_count)
-    : backend_{ std::move(backend) }
+LocalData::LocalData(std::unique_ptr<Backend> backend, size_t worker_count, PostCallback post_callback)
+    : impl_{ std::make_unique<Impl>(std::move(backend), worker_count, std::move(post_callback)) }
 {
 }
 
 LocalData::~LocalData() = default;
 
-// NOLINTNEXTLINE(performance-unnecessary-value-param): keep callback by value so a later async backend can take ownership.
 void LocalData::read(tr_torrent_id_t const id, tr_byte_span_t const byte_span, OnRead on_read)
 {
-    auto data = std::make_unique<BlockData>();
-    auto const err = backend_->read(id, byte_span, *data);
-    if (err != 0)
-    {
-        data.reset();
-    }
-
-    if (on_read)
-    {
-        std::move(on_read)(id, byte_span, make_error(err), std::move(data));
-    }
+    impl_->read(id, byte_span, std::move(on_read));
 }
 
-// NOLINTNEXTLINE(performance-unnecessary-value-param): keep callback by value so a later async backend can take ownership.
 void LocalData::test_piece(tr_torrent_id_t const id, tr_piece_index_t const piece, OnTest on_test)
 {
-    auto hash = tr_sha1_digest_t{};
-    auto const err = backend_->test_piece(id, piece, hash);
-
-    if (on_test)
-    {
-        std::move(on_test)(id, piece, make_error(err), err == 0 ? std::optional<tr_sha1_digest_t>{ hash } : std::nullopt);
-    }
+    impl_->test_piece(id, piece, std::move(on_test));
 }
 
 void LocalData::write(
     tr_torrent_id_t const id,
     tr_byte_span_t const byte_span,
     std::unique_ptr<BlockData> data,
-    OnWrite on_write) // NOLINT(performance-unnecessary-value-param)
+    OnWrite on_write)
 {
-    auto err = tr_error_code_t{ TR_ERROR_EINVAL };
-    if (data != nullptr)
-    {
-        err = backend_->write(id, byte_span, *data);
-    }
-
-    if (on_write)
-    {
-        std::move(on_write)(id, byte_span, make_error(err));
-    }
+    impl_->write(id, byte_span, std::move(data), std::move(on_write));
 }
 
 void LocalData::close_torrent(tr_torrent_id_t const tor_id)
 {
-    backend_->close_torrent(tor_id);
+    impl_->close_torrent(tor_id);
 }
 
 void LocalData::close_file(tr_torrent_id_t const tor_id, tr_file_index_t const file_num)
 {
-    backend_->close_file(tor_id, file_num);
+    impl_->close_file(tor_id, file_num);
 }
 
 void LocalData::close_all()
 {
-    backend_->close_all();
+    impl_->close_all();
 }
 
 void LocalData::move(
@@ -325,19 +1214,14 @@ void LocalData::move(
     std::string_view const old_parent,
     std::string_view const parent,
     std::string_view const parent_name,
-    OnMove on_move) // NOLINT(performance-unnecessary-value-param)
+    OnMove on_move)
 {
-    auto const err = backend_->move(id, old_parent, parent, parent_name);
-
-    if (on_move)
-    {
-        std::move(on_move)(id, make_error(err));
-    }
+    impl_->move(id, old_parent, parent, parent_name, std::move(on_move));
 }
 
 void LocalData::remove(tr_torrent_id_t const id, tr_torrent_remove_func remove_func)
 {
-    static_cast<void>(backend_->remove(id, std::move(remove_func)));
+    impl_->remove(id, std::move(remove_func));
 }
 
 void LocalData::rename(
@@ -346,16 +1230,43 @@ void LocalData::rename(
     std::string_view const newname,
     tr_torrent_rename_done_func callback)
 {
-    backend_->rename(id, oldpath, newname, std::move(callback));
+    impl_->rename(id, oldpath, newname, std::move(callback));
 }
 
 void LocalData::shutdown()
 {
+    impl_->shutdown();
 }
 
-uint64_t LocalData::enqueued_write_bytes()
+size_t LocalData::default_worker_count() noexcept
 {
-    return 0U;
+    if (auto const env = tr_env_get_string("TR_IO_WORKERS"); !std::empty(env))
+    {
+        char* end = nullptr;
+        auto const parsed = std::strtol(env.c_str(), &end, 10);
+        if (end != env.c_str() && *end == '\0' && parsed >= 0L)
+        {
+            return std::clamp<size_t>(static_cast<size_t>(parsed), 0U, 16U);
+        }
+    }
+
+    auto const hw = std::thread::hardware_concurrency();
+    return hw == 0U ? 2U : std::clamp<size_t>(hw, 2U, 4U);
+}
+
+size_t LocalData::worker_count() const noexcept
+{
+    return impl_->worker_count();
+}
+
+uint64_t LocalData::pending_write_bytes() const noexcept
+{
+    return impl_->pending_write_bytes();
+}
+
+uint64_t LocalData::enqueued_write_bytes() noexcept
+{
+    return global_enqueued_write_bytes_.load(std::memory_order_relaxed);
 }
 
 } // namespace tr

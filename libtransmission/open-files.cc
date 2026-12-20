@@ -123,22 +123,23 @@ bool preallocate_file_full(tr_sys_file_t fd, uint64_t length, tr_error* error)
 
 // ---
 
-std::optional<tr_sys_file_t> tr_open_files::get(tr_torrent_id_t tor_id, tr_file_index_t file_num, bool writable)
+tr_open_files::Handle tr_open_files::acquire(tr_torrent_id_t tor_id, tr_file_index_t file_num, bool writable)
 {
-    if (auto* const found = pool_.get(make_key(tor_id, file_num)); found != nullptr)
+    auto const lock = std::scoped_lock{ mutex_ };
+    if (auto* const found = pool_.get(make_key(tor_id, file_num)); found != nullptr && *found != nullptr)
     {
-        if (writable && !found->writable_)
+        if (writable && !(*found)->writable_)
         {
             return {};
         }
 
-        return found->fd_;
+        return Handle{ *found };
     }
 
     return {};
 }
 
-std::optional<tr_sys_file_t> tr_open_files::get(
+tr_open_files::Handle tr_open_files::acquire(
     tr_torrent_id_t tor_id,
     tr_file_index_t file_num,
     bool writable,
@@ -146,30 +147,56 @@ std::optional<tr_sys_file_t> tr_open_files::get(
     tr_file_preallocation allocation,
     uint64_t file_size)
 {
-    // is there already an entry
     auto key = make_key(tor_id, file_num);
-    if (auto* const found = pool_.get(key); found != nullptr)
     {
-        if (!writable || found->writable_)
+        auto lock = std::unique_lock{ mutex_ };
+        opening_cv_.wait(lock, [this, &key]() { return !opening_.contains(key); });
+
+        if (auto* const found = pool_.get(key); found != nullptr && *found != nullptr)
         {
-            return found->fd_;
+            if (!writable || (*found)->writable_)
+            {
+                return Handle{ *found };
+            }
+
+            pool_.erase(key); // drop cache ref so we can re-open as writable
         }
 
-        pool_.erase(key); // close so we can re-open as writable
+        opening_.insert(key);
     }
 
-    // create subfolders, if any
+    struct OpeningGuard
+    {
+        tr_open_files& self;
+        Key const& key;
+        bool finished = false;
+
+        ~OpeningGuard()
+        {
+            if (!finished)
+            {
+                auto const lock = std::scoped_lock{ self.mutex_ };
+                self.opening_.erase(key);
+                self.opening_cv_.notify_all();
+            }
+        }
+    };
+    auto guard = OpeningGuard{ .self = *this, .key = key };
+
+    // Perform directory creation, stat, open, preallocate, and truncate outside mutex_.
     auto error = tr_error{};
     if (writable)
     {
         if (auto const dir = tr_sys_path_dirname(filename); !tr_sys_dir_create(dir, TR_SYS_DIR_CREATE_PARENTS, 0777, &error))
         {
+            auto const saved_errno = error ? error.code() : errno;
             tr_logAddError(
                 fmt::format(
                     fmt::runtime(_("Couldn't create '{path}': {error} ({error_code})")),
                     fmt::arg("path", dir),
                     fmt::arg("error", error.message()),
                     fmt::arg("error_code", error.code())));
+            errno = saved_errno;
             return {};
         }
     }
@@ -187,12 +214,14 @@ std::optional<tr_sys_file_t> tr_open_files::get(
     auto const fd = tr_sys_file_open(filename, flags, 0666, &error);
     if (!is_open(fd))
     {
+        auto const saved_errno = error ? error.code() : errno;
         tr_logAddError(
             fmt::format(
                 fmt::runtime(_("Couldn't open '{path}': {error} ({error_code})")),
                 fmt::arg("path", filename),
                 fmt::arg("error", error.message()),
                 fmt::arg("error_code", error.code())));
+        errno = saved_errno;
         return {};
     }
 
@@ -216,6 +245,7 @@ std::optional<tr_sys_file_t> tr_open_files::get(
 
         if (!success)
         {
+            auto const saved_errno = error ? error.code() : errno;
             tr_logAddError(
                 fmt::format(
                     fmt::runtime(_("Couldn't preallocate '{path}': {error} ({error_code})")),
@@ -223,6 +253,7 @@ std::optional<tr_sys_file_t> tr_open_files::get(
                     fmt::arg("error", error.message()),
                     fmt::arg("error_code", error.code())));
             tr_sys_file_close(fd);
+            errno = saved_errno;
             return {};
         }
 
@@ -236,6 +267,7 @@ std::optional<tr_sys_file_t> tr_open_files::get(
     // https://bugs.launchpad.net/ubuntu/+source/transmission/+bug/318249
     if (resize_needed && !tr_sys_file_truncate(fd, file_size, &error))
     {
+        auto const saved_errno = error ? error.code() : errno;
         tr_logAddWarn(
             fmt::format(
                 fmt::runtime(_("Couldn't truncate '{path}': {error} ({error_code})")),
@@ -243,33 +275,76 @@ std::optional<tr_sys_file_t> tr_open_files::get(
                 fmt::arg("error", error.message()),
                 fmt::arg("error_code", error.code())));
         tr_sys_file_close(fd);
+        errno = saved_errno;
         return {};
     }
 
-    // cache it
-    auto& entry = pool_.add(std::move(key));
-    entry.fd_ = fd;
-    entry.writable_ = writable;
+    auto file = std::make_shared<File>(fd, writable);
+    {
+        auto const lock = std::scoped_lock{ mutex_ };
+        opening_.erase(key);
+        guard.finished = true;
+        pool_.add(std::move(key)) = file;
+        opening_cv_.notify_all();
+    }
 
-    return fd;
+    return Handle{ std::move(file) };
+}
+
+std::optional<tr_sys_file_t> tr_open_files::get(tr_torrent_id_t tor_id, tr_file_index_t file_num, bool writable)
+{
+    if (auto handle = acquire(tor_id, file_num, writable))
+    {
+        return handle.fd();
+    }
+
+    return {};
+}
+
+std::optional<tr_sys_file_t> tr_open_files::get(
+    tr_torrent_id_t tor_id,
+    tr_file_index_t file_num,
+    bool writable,
+    std::string_view const filename,
+    tr_file_preallocation allocation,
+    uint64_t file_size)
+{
+    if (auto handle = acquire(tor_id, file_num, writable, filename, allocation, file_size))
+    {
+        return handle.fd();
+    }
+
+    return {};
 }
 
 void tr_open_files::close_all()
 {
+    auto lock = std::unique_lock{ mutex_ };
+    opening_cv_.wait(lock, [this]() { return opening_.empty(); });
     pool_.clear();
 }
 
 void tr_open_files::close_torrent(tr_torrent_id_t tor_id)
 {
-    pool_.erase_if([&tor_id](Key const& key, Val const& /*unused*/) { return key.first == tor_id; });
+    auto lock = std::unique_lock{ mutex_ };
+    opening_cv_.wait(
+        lock,
+        [this, tor_id]()
+        {
+            return std::ranges::none_of(opening_, [tor_id](Key const& key) { return key.first == tor_id; });
+        });
+    pool_.erase_if([&tor_id](Key const& key, std::shared_ptr<File> const& /*unused*/) { return key.first == tor_id; });
 }
 
 void tr_open_files::close_file(tr_torrent_id_t tor_id, tr_file_index_t file_num)
 {
-    pool_.erase(make_key(tor_id, file_num));
+    auto const key = make_key(tor_id, file_num);
+    auto lock = std::unique_lock{ mutex_ };
+    opening_cv_.wait(lock, [this, &key]() { return !opening_.contains(key); });
+    pool_.erase(key);
 }
 
-tr_open_files::Val::~Val()
+tr_open_files::File::~File()
 {
     if (is_open(fd_))
     {

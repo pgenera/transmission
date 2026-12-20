@@ -12,6 +12,7 @@
 #include <cstddef> // size_t
 #include <cstdint> // uintX_t
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -33,6 +34,8 @@ class LocalData
 public:
     using BlockData = small::max_size_vector<uint8_t, TrBlockSize>;
 
+    using PostCallback = std::function<void(std::function<void()>)>;
+
     using OnRead = std::function<
         void(tr_torrent_id_t, tr_byte_span_t byte_span, tr_error const& error, std::unique_ptr<BlockData> data)>;
 
@@ -43,10 +46,27 @@ public:
 
     using OnMove = std::function<void(tr_torrent_id_t, tr_error const& error)>;
 
+    static constexpr uint64_t WriteQueueSoftLimitBytes = 32U * 1024U * 1024U;
+    static constexpr uint64_t WriteQueueHardLimitBytes = 64U * 1024U * 1024U;
+
     class Backend
     {
     public:
         virtual ~Backend() = default;
+
+        virtual void prepare_torrent(tr_torrent_id_t /*tor_id*/)
+        {
+        }
+        virtual void forget_torrent(tr_torrent_id_t /*tor_id*/)
+        {
+        }
+        virtual void set_post_callback(PostCallback /*post_callback*/)
+        {
+        }
+        [[nodiscard]] virtual tr_byte_span_t piece_byte_span(tr_torrent_id_t /*tor_id*/, tr_piece_index_t /*piece*/) const
+        {
+            return { .begin = 0U, .end = std::numeric_limits<uint64_t>::max() };
+        }
 
         [[nodiscard]] virtual tr_error_code_t read(tr_torrent_id_t tor_id, tr_byte_span_t byte_span, BlockData& setme) = 0;
         [[nodiscard]] virtual tr_error_code_t test_piece(
@@ -73,8 +93,12 @@ public:
         virtual void close_file(tr_torrent_id_t tor_id, tr_file_index_t file_num) = 0;
     };
 
-    explicit LocalData(tr_torrents const& torrents, tr_open_files& open_files, size_t worker_count = {});
-    explicit LocalData(std::unique_ptr<Backend> backend, size_t worker_count = {});
+    explicit LocalData(
+        tr_torrents const& torrents,
+        tr_open_files& open_files,
+        size_t worker_count = {},
+        PostCallback post_callback = {});
+    explicit LocalData(std::unique_ptr<Backend> backend, size_t worker_count = {}, PostCallback post_callback = {});
 
     LocalData(LocalData const&) = delete;
     LocalData(LocalData&&) = delete;
@@ -98,10 +122,15 @@ public:
     void remove(tr_torrent_id_t id, tr_torrent_remove_func remove_func);
     void rename(tr_torrent_id_t id, std::string_view oldpath, std::string_view newname, tr_torrent_rename_done_func callback);
     void shutdown();
-    [[nodiscard]] static uint64_t enqueued_write_bytes();
+
+    [[nodiscard]] static size_t default_worker_count() noexcept;
+    [[nodiscard]] size_t worker_count() const noexcept;
+    [[nodiscard]] uint64_t pending_write_bytes() const noexcept;
+    [[nodiscard]] static uint64_t enqueued_write_bytes() noexcept;
 
 private:
-    std::unique_ptr<Backend> backend_;
+    class Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace tr

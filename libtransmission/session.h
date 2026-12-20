@@ -1306,8 +1306,13 @@ private:
     tr_torrents torrents_;
 
 public:
-    // depends-on: open_files_, torrents_
-    tr::LocalData local_data{ torrents_, open_files_ };
+    // depends-on: session_thread_, open_files_, torrents_
+    tr::LocalData local_data{
+        torrents_,
+        open_files_,
+        tr::LocalData::default_worker_count(),
+        [this](std::function<void()> fn) { session_thread_->queue(std::move(fn)); },
+    };
 
 private:
     // depends-on: settings_, session_thread_, timer_maker_, web_

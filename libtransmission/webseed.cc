@@ -20,13 +20,14 @@
 #include "libtransmission/bandwidth.h"
 #include "libtransmission/bitfield.h"
 #include "libtransmission/block-info.h"
-#include "libtransmission/inout.h"
+#include "libtransmission/error.h"
+#include "libtransmission/local-data.h"
+#include "libtransmission/torrent.h"
 #include "libtransmission/peer-common.h"
 #include "libtransmission/peer-mgr.h"
 #include "libtransmission/session.h"
 #include "libtransmission/string-utils.h"
 #include "libtransmission/timer.h"
-#include "libtransmission/torrent.h"
 #include "libtransmission/tr-assert.h"
 #include "libtransmission/tr-buffer.h"
 #include "libtransmission/tr-strbuf.h"
@@ -381,7 +382,7 @@ void tr_webseed_task::use_fetched_blocks()
             break;
         }
 
-        if (tor.has_block(loc_.block))
+        if (tor.has_block(loc_.block) || tor.is_block_write_pending(loc_.block))
         {
             content_.drain(block_size);
         }
@@ -394,15 +395,54 @@ void tr_webseed_task::use_fetched_blocks()
             session_->run_in_session_thread(
                 [buf = std::move(block_buf), loc = loc_, session = session_, tor_id = tor.id(), webseed = webseed_]()
                 {
-                    if (auto* const torrent = session->torrents().get(tor_id))
+                    auto* const torrent = session->torrents().get(tor_id);
+                    if (torrent == nullptr || torrent->is_deleting())
                     {
-                        webseed->active_requests.unset(loc.block);
-                        if (tr_ioWrite(*torrent, session->openFiles(), loc, buf) != 0)
-                        {
-                            return;
-                        }
-                        webseed->publish(tr_peer_event::GotBlock(torrent->block_info(), loc.block));
+                        return;
                     }
+
+                    webseed->active_requests.unset(loc.block);
+                    if (torrent->has_block(loc.block) || torrent->is_block_write_pending(loc.block))
+                    {
+                        return;
+                    }
+
+                    auto data = std::make_unique<tr::LocalData::BlockData>();
+                    data->assign(std::begin(buf), std::end(buf));
+
+                    auto const epoch = torrent->io_epoch();
+                    auto const byte_span = torrent->block_info().byte_span_for_block(loc.block);
+                    torrent->mark_block_write_pending(loc.block);
+                    webseed->publish(tr_peer_event::GotBlock(torrent->block_info(), loc.block));
+
+                    session->local_data.write(
+                        tor_id,
+                        byte_span,
+                        std::move(data),
+                        [session, tor_id, epoch, block = loc.block](
+                            tr_torrent_id_t /*id*/,
+                            tr_byte_span_t /*span*/,
+                            tr_error const& error)
+                        {
+                            auto* const target = session->torrents().get(tor_id);
+                            if (target == nullptr || target->is_deleting() || target->io_epoch() != epoch)
+                            {
+                                return;
+                            }
+
+                            target->clear_block_write_pending(block);
+                            if (error)
+                            {
+                                if (!target->error().is_local_error())
+                                {
+                                    target->error().set_local_error(error.message());
+                                    tr_torrentStop(target);
+                                }
+                                return;
+                            }
+
+                            target->on_block_received(block);
+                        });
                 });
         }
 

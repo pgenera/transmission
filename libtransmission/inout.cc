@@ -68,7 +68,7 @@ bool write_entire_buf(tr_sys_file_t const fd, uint64_t file_offset, std::span<ui
     return true;
 }
 
-[[nodiscard]] std::optional<tr_sys_file_t> get_fd(
+[[nodiscard]] tr_open_files::Handle get_fd(
     tr_session& session,
     tr_open_files& open_files,
     tr_torrent const& tor,
@@ -79,7 +79,7 @@ bool write_entire_buf(tr_sys_file_t const fd, uint64_t file_offset, std::span<ui
     auto const tor_id = tor.id();
 
     // is the file already open in the fd pool?
-    if (auto const fd = open_files.get(tor_id, file_index, writable); fd)
+    if (auto fd = open_files.acquire(tor_id, file_index, writable); fd)
     {
         return fd;
     }
@@ -90,7 +90,7 @@ bool write_entire_buf(tr_sys_file_t const fd, uint64_t file_offset, std::span<ui
                                                                        tr_file_preallocation::None;
     if (auto const found = tor.find_file(file_index); found)
     {
-        return open_files.get(tor_id, file_index, writable, found->filename(), prealloc, file_size);
+        return open_files.acquire(tor_id, file_index, writable, found->filename(), prealloc, file_size);
     }
 
     // do we want to create it?
@@ -100,7 +100,7 @@ bool write_entire_buf(tr_sys_file_t const fd, uint64_t file_offset, std::span<ui
         auto const base = tor.current_dir();
         auto const suffix = session.isIncompleteFileNamingEnabled() ? tr_torrent_files::PartialFileSuffix : ""sv;
         auto const filename = tr_pathbuf{ base, '/', tor.file_subpath(file_index), suffix };
-        if (auto const fd = open_files.get(tor_id, file_index, writable, filename, prealloc, file_size); fd)
+        if (auto fd = open_files.acquire(tor_id, file_index, writable, filename, prealloc, file_size); fd)
         {
             // make a note that we just created a file
             session.add_file_created();
